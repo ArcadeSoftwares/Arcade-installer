@@ -1,6 +1,7 @@
 #include <gtk/gtk.h>
 #include <adwaita.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <gio/gdesktopappinfo.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -16,6 +17,7 @@ typedef struct {
     GtkWidget *cancel, *install, *log_button;
     GtkWidget *log_window;
     GtkTextBuffer *log_buffer;
+    GAppInfo *launch_app_info;
     char *package_path, *pending_path, *icon_dir;
     GString *installer_output;
     guint log_escape_state;
@@ -32,7 +34,7 @@ typedef struct {
 typedef struct { char *path; gboolean is_deb, is_rpm, is_arch, is_tarball; guint generation; } LoadJob;
 
 typedef struct {
-    char *name, *version, *publisher, *description, *icon_path, *tmpdir;
+    char *name, *version, *publisher, *description, *icon_path, *desktop_path, *tmpdir;
     goffset size;
 } PkgInfo;
 
@@ -233,20 +235,42 @@ static const char *RPM_ASSETS =
     "chmod -R u+rwX \"$2\" 2>/dev/null\n"
     "exit 0\n";
 
-static void read_desktop(GPtrArray *files, char **name, char **icon) {
+static const char *ARCHIVE_ASSETS =
+    "case \"$1\" in\n"
+    "  *.tar.zst|*.pkg.tar.zst) tar --zstd -xf \"$1\" -C \"$2\" --no-same-owner --no-same-permissions --wildcards '*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null ;;\n"
+    "  *.tar.xz|*.pkg.tar.xz) tar -xJf \"$1\" -C \"$2\" --no-same-owner --no-same-permissions --wildcards '*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null ;;\n"
+    "  *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$2\" --no-same-owner --no-same-permissions --wildcards '*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null ;;\n"
+    "  *.tar) tar -xf \"$1\" -C \"$2\" --no-same-owner --no-same-permissions --wildcards '*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null ;;\n"
+    "esac\n"
+    "chmod -R u+rwX \"$2\" 2>/dev/null\n"
+    "exit 0\n";
+
+static void read_desktop(GPtrArray *files, char **name, char **icon, char **desktop_path) {
     for (guint i = 0; i < files->len; i++) {
         const char *p = g_ptr_array_index(files, i);
         if (!g_str_has_suffix(p, ".desktop")) continue;
         GKeyFile *kf = g_key_file_new();
         if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
             char *n = g_key_file_get_string(kf, "Desktop Entry", "Name", NULL);
-            if (n && *n) {
+            char *type = g_key_file_get_string(kf, "Desktop Entry", "Type", NULL);
+            char *exec = g_key_file_get_string(kf, "Desktop Entry", "Exec", NULL);
+            gboolean dbus_activatable = g_key_file_get_boolean(kf, "Desktop Entry", "DBusActivatable", NULL);
+            gboolean hidden = g_key_file_get_boolean(kf, "Desktop Entry", "Hidden", NULL) ||
+                              g_key_file_get_boolean(kf, "Desktop Entry", "NoDisplay", NULL);
+            gboolean is_application = !type || g_str_equal(type, "Application");
+            gboolean launchable = (exec && *exec) || dbus_activatable;
+            if (n && *n && is_application && launchable && !hidden) {
                 *name = n;
                 *icon = g_key_file_get_string(kf, "Desktop Entry", "Icon", NULL);
+                *desktop_path = g_strdup(p);
+                g_free(type);
+                g_free(exec);
                 g_key_file_free(kf);
                 return;
             }
             g_free(n);
+            g_free(type);
+            g_free(exec);
         }
         g_key_file_free(kf);
     }
@@ -308,12 +332,13 @@ static char *rpm_line(char **lines, guint n, guint i) {
 static void pkg_info_free(PkgInfo *i) {
     if (!i) return;
     g_free(i->name); g_free(i->version); g_free(i->publisher);
-    g_free(i->description); g_free(i->icon_path);
+    g_free(i->description); g_free(i->icon_path); g_free(i->desktop_path);
     if (i->tmpdir) { remove_tree(i->tmpdir); g_free(i->tmpdir); }
     g_free(i);
 }
 
-static PkgInfo *inspect_package(const char *path, gboolean is_deb, gboolean is_rpm, gboolean is_arch) {
+static PkgInfo *inspect_package(const char *path, gboolean is_deb, gboolean is_rpm,
+                                gboolean is_arch, gboolean is_tarball) {
     PkgInfo *info = g_new0(PkgInfo, 1);
     char *maintainer = NULL, *homepage = NULL, *desktop_name = NULL, *icon_name = NULL;
 
@@ -359,10 +384,12 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb, gboolean is_r
 
     info->tmpdir = g_dir_make_tmp("arcade-installer-XXXXXX", NULL);
     if (info->tmpdir) {
-        if (!is_arch) run_script(is_deb ? DEB_ASSETS : RPM_ASSETS, path, info->tmpdir);
+        if (is_deb) run_script(DEB_ASSETS, path, info->tmpdir);
+        else if (is_rpm) run_script(RPM_ASSETS, path, info->tmpdir);
+        else if (is_arch || is_tarball) run_script(ARCHIVE_ASSETS, path, info->tmpdir);
         GPtrArray *files = g_ptr_array_new_with_free_func(g_free);
         collect_files(info->tmpdir, files);
-        read_desktop(files, &desktop_name, &icon_name);
+        read_desktop(files, &desktop_name, &icon_name, &info->desktop_path);
         info->icon_path = pick_icon(files, icon_name);
         g_ptr_array_free(files, TRUE);
     }
@@ -388,7 +415,9 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb, gboolean is_r
 static void inspect_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
     (void)source; (void)cancellable;
     LoadJob *job = task_data;
-    g_task_return_pointer(task, inspect_package(job->path, job->is_deb, job->is_rpm, job->is_arch), (GDestroyNotify)pkg_info_free);
+    g_task_return_pointer(task, inspect_package(job->path, job->is_deb, job->is_rpm,
+                                                job->is_arch, job->is_tarball),
+                          (GDestroyNotify)pkg_info_free);
 }
 
 static void load_job_free(LoadJob *job) { g_free(job->path); g_free(job); }
@@ -549,6 +578,9 @@ static void show_package(App *app, const PkgInfo *info) {
 
     app->installed = FALSE;
     gtk_button_set_label(GTK_BUTTON(app->install), "Install");
+    gtk_button_set_label(GTK_BUTTON(app->cancel), "Cancel");
+    gtk_widget_remove_css_class(app->cancel, "flat");
+    gtk_widget_add_css_class(app->cancel, "cancel-pill");
     gtk_widget_set_visible(app->cancel, TRUE);
     gtk_widget_set_sensitive(app->cancel, TRUE);
     gtk_widget_set_sensitive(app->install, TRUE);
@@ -586,7 +618,10 @@ static void inspect_done(GObject *source, GAsyncResult *result, gpointer data) {
     app->package_is_tarball = job->is_tarball;
 
     char *old_dir = app->icon_dir;
-    if (info->icon_path) { app->icon_dir = info->tmpdir; info->tmpdir = NULL; }
+    g_clear_object(&app->launch_app_info);
+    if (info->desktop_path)
+        app->launch_app_info = G_APP_INFO(g_desktop_app_info_new_from_filename(info->desktop_path));
+    if (info->icon_path || info->desktop_path) { app->icon_dir = info->tmpdir; info->tmpdir = NULL; }
     else app->icon_dir = NULL;
 
     show_package(app, info);
@@ -773,8 +808,12 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
 
     if (success) {
         app->installed = TRUE;
-        gtk_button_set_label(GTK_BUTTON(app->install), "Done");
-        gtk_widget_set_visible(app->cancel, FALSE);
+        gtk_button_set_label(GTK_BUTTON(app->cancel), "Done");
+        gtk_widget_remove_css_class(app->cancel, "cancel-pill");
+        gtk_widget_add_css_class(app->cancel, "flat");
+        gtk_button_set_label(GTK_BUTTON(app->install), "Open");
+        gtk_widget_set_sensitive(app->install, app->launch_app_info != NULL);
+        gtk_widget_set_visible(app->cancel, TRUE);
         set_status(app, "Installed successfully.", FALSE, FALSE);
     } else if (exit_code == 126) {
         set_status(app, "Installation was cancelled.", FALSE, FALSE);
@@ -930,6 +969,17 @@ static void rpmextract_ready(GObject *source, GAsyncResult *result, gpointer dat
     on_install(NULL, app);
 }
 
+/* Only overwrite existing package paths that are not owned by pacman. */
+static const char *PACMAN_INSTALL_HELPER =
+    "install_converted_package() { "
+    "local root=\"$1\" package=\"$2\" path relative target; local -a args=(pacman -U --noconfirm); "
+    "while IFS= read -r -d '' path; do "
+    "relative=\"${path#\"$root\"/}\"; target=\"/$relative\"; "
+    "if { [[ -e \"$target\" ]] || [[ -L \"$target\" ]]; } && ! pacman -Qo -- \"$target\" >/dev/null 2>&1; then "
+    "args+=(--overwrite \"$target\"); fi; "
+    "done < <(find \"$root\" -mindepth 1 \\( -type f -o -type l \\) -print0); "
+    "\"${args[@]}\" \"$package\"; }\n";
+
 /* Drop Debian version syntax and map common Electron runtime deps to Arch names. */
 static const char *DEBTAP_CONVERT_SCRIPT =
     "set -e; "
@@ -955,7 +1005,7 @@ static const char *DEBTAP_CONVERT_SCRIPT =
     "cd \"$d/repack\"; "
     "bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' * .PKGINFO .INSTALL 2>/dev/null; "
     "tar --zstd -cf \"$d/fixed.pkg.tar.zst\" --transform='s,^[.]/,,' .; "
-    "pacman -U --noconfirm \"$d/fixed.pkg.tar.zst\"";
+    "install_converted_package \"$d/repack\" \"$d/fixed.pkg.tar.zst\"";
 
 static void debtap_dialog_response(AdwAlertDialog *dialog, const char *response, gpointer data) {
     (void)dialog;
@@ -978,7 +1028,17 @@ static void debtap_dialog_response(AdwAlertDialog *dialog, const char *response,
 static void on_install(GtkButton *button, gpointer data) {
     (void)button;
     App *app = data;
-    if (app->installed) { gtk_window_close(GTK_WINDOW(app->window)); return; }
+    if (app->installed) {
+        if (app->launch_app_info) {
+            GError *error = NULL;
+            if (!g_app_info_launch(app->launch_app_info, NULL, NULL, &error)) {
+                set_status(app, error ? error->message : "Could not open the installed application.",
+                           FALSE, TRUE);
+                g_clear_error(&error);
+            }
+        }
+        return;
+    }
     if (!app->package_path || app->installer) return;
 
     const char *mgr = find_manager(app->package_is_deb, app->package_is_rpm);
@@ -1036,6 +1096,7 @@ static void on_install(GtkButton *button, gpointer data) {
     }
 
     GPtrArray *a = g_ptr_array_new();
+    char *owned_script = NULL;
     g_ptr_array_add(a, "pkexec");
     if (app->package_is_arch) {
         g_ptr_array_add(a, "pacman");
@@ -1043,14 +1104,15 @@ static void on_install(GtkButton *button, gpointer data) {
         g_ptr_array_add(a, "--noconfirm");
         g_ptr_array_add(a, app->package_path);
     } else if (g_str_equal(mgr, "pacman")) {
-        const char *script = app->package_is_tarball
-            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+        const char *script_body = app->package_is_tarball
+            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; install_converted_package \"$d/root\" \"$d.pkg.tar.zst\""
             : app->package_is_rpm
-            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; if command -v rpmextract.sh >/dev/null; then rpmextract.sh -C \"$d/root\" \"$1\"; else rpm2cpio \"$1\" | (cd \"$d/root\" && cpio -idm --quiet --no-absolute-filenames); fi; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; if command -v rpmextract.sh >/dev/null; then rpmextract.sh -C \"$d/root\" \"$1\"; else rpm2cpio \"$1\" | (cd \"$d/root\" && cpio -idm --quiet --no-absolute-filenames); fi; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; install_converted_package \"$d/root\" \"$d.pkg.tar.zst\""
             : DEBTAP_CONVERT_SCRIPT;
-        g_ptr_array_add(a, g_str_equal(mgr, "pacman") && !app->package_is_arch && !app->package_is_tarball ? "bash" : "sh");
+        owned_script = g_strconcat(PACMAN_INSTALL_HELPER, script_body, NULL);
+        g_ptr_array_add(a, "bash");
         g_ptr_array_add(a, "-c");
-        g_ptr_array_add(a, (gpointer)script);
+        g_ptr_array_add(a, owned_script);
         g_ptr_array_add(a, "sh");
         g_ptr_array_add(a, app->package_path);
     } else if (app->package_is_deb) {
@@ -1073,6 +1135,7 @@ static void on_install(GtkButton *button, gpointer data) {
     app->installer = g_subprocess_newv((const char * const *)argv,
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
     g_free(argv);
+    g_free(owned_script);
     if (!app->installer) {
         set_status(app, error->message, FALSE, TRUE);
         g_clear_error(&error);
@@ -1166,6 +1229,7 @@ static void on_open_files(GApplication *application, GFile **files, gint n_files
 static void on_shutdown(GApplication *application, gpointer data) {
     (void)data;
     App *app = g_object_get_data(G_OBJECT(application), APP_KEY);
+    if (app) g_clear_object(&app->launch_app_info);
     if (app && app->icon_dir) { remove_tree(app->icon_dir); g_clear_pointer(&app->icon_dir, g_free); }
 }
 

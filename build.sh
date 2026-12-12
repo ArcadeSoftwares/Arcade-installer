@@ -7,7 +7,7 @@ case "${1:-}" in
     command -v pkg-config >/dev/null || { echo "pkg-config is required" >&2; exit 1; }
     mkdir -p build/tmp
     export TMPDIR="$PWD/build/tmp"
-    cc -pipe -Wall -Wextra -O2 main.c -o build/arcade-installer $(pkg-config --cflags --libs gtk4 libadwaita-1)
+    cc -pipe -Wall -Wextra -O2 main.c -o build/arcade-installer $(pkg-config --cflags --libs gtk4 libadwaita-1 gio-unix-2.0)
     exec ./build/arcade-installer
     ;;
   --build)
@@ -37,7 +37,7 @@ case "${1:-}" in
     mkdir -p build/tmp
     export TMPDIR="$PWD/build/tmp"
     cc -pipe -Wall -Wextra -O2 \
-      main.c -o build/arcade-installer $(pkg-config --cflags --libs gtk4 libadwaita-1)
+      main.c -o build/arcade-installer $(pkg-config --cflags --libs gtk4 libadwaita-1 gio-unix-2.0)
     sudo install -Dm755 build/arcade-installer /usr/local/bin/arcade-installer
     sudo install -Dm644 assets/arcade-installer.png /usr/local/share/icons/hicolor/256x256/apps/arcade-installer.png
     if [ -f /usr/share/icons/hicolor/index.theme ]; then
