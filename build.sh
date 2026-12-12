@@ -34,7 +34,7 @@ case "${1:-}" in
       "$HOME/.local/share/applications/arcade-installer.desktop" \
       "$HOME/.local/share/icons/hicolor/256x256/apps/arcade-installer.png"
     mkdir -p build
-    cc -Wall -Wextra -O2 -DARCADE_ICON_PATH=\"/usr/local/share/icons/hicolor/256x256/apps/arcade-installer.png\" \
+    cc -Wall -Wextra -O2 \
       main.c -o build/arcade-installer $(pkg-config --cflags --libs gtk4 libadwaita-1)
     sudo install -Dm755 build/arcade-installer /usr/local/bin/arcade-installer
     sudo install -Dm644 assets/arcade-installer.png /usr/local/share/icons/hicolor/256x256/apps/arcade-installer.png
@@ -46,7 +46,7 @@ case "${1:-}" in
 Type=Application
 Name=Arcade Installer
 Comment=Install applications
-Exec=/usr/local/bin/arcade-installer
+Exec=/usr/local/bin/arcade-installer %f
 TryExec=/usr/local/bin/arcade-installer
 Icon=arcade-installer
 Terminal=false

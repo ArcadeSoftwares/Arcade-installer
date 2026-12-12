@@ -3,13 +3,8 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
-#ifndef ARCADE_ICON_PATH
-#define ARCADE_ICON_PATH "assets/arcade-installer.png"
-#endif
-
 typedef struct {
     GtkWidget *window;
-    GtkWidget *icon;
     GtkWidget *name;
     GtkWidget *publisher;
     GtkWidget *version;
@@ -17,7 +12,6 @@ typedef struct {
     GtkWidget *status;
     GtkWidget *install;
     char *package_path;
-    char *icon_path;
     gboolean package_is_deb;
     GSubprocess *installer;
 } App;
@@ -116,55 +110,6 @@ static char *run_query(char **argv) {
     g_free(out);
     g_strstrip(valid);
     return valid;
-}
-
-static char *extract_package_icon(const char *path, gboolean is_deb) {
-    char *template = g_build_filename(g_get_tmp_dir(), "arcade-package-XXXXXX", NULL);
-    if (!g_mkdtemp(template)) { g_free(template); return NULL; }
-    char *quoted_path = g_shell_quote(path);
-    char *quoted_dir = g_shell_quote(template);
-    char *command = is_deb
-        ? g_strdup_printf("dpkg-deb -x %s %s", quoted_path, quoted_dir)
-        : g_strdup_printf("rpm2cpio %s | (cd %s && cpio -idm --quiet)", quoted_path, quoted_dir);
-    int exit_status = 0;
-    g_spawn_command_line_sync(command, NULL, NULL, &exit_status, NULL);
-    g_free(command); g_free(quoted_path); g_free(quoted_dir);
-    if (exit_status != 0) { g_free(template); return NULL; }
-
-    char *found = NULL;
-    GQueue dirs = G_QUEUE_INIT;
-    g_queue_push_tail(&dirs, g_strdup(template));
-    while (!g_queue_is_empty(&dirs) && !found) {
-        char *dir = g_queue_pop_head(&dirs);
-        GDir *scan = g_dir_open(dir, 0, NULL);
-        const char *entry;
-        while (scan && (entry = g_dir_read_name(scan))) {
-            char *item = g_build_filename(dir, entry, NULL);
-            if (g_file_test(item, G_FILE_TEST_IS_DIR)) {
-                g_queue_push_tail(&dirs, item);
-                continue;
-            }
-            char *lower = g_ascii_strdown(entry, -1);
-            gboolean image = g_str_has_suffix(lower, ".png") ||
-                g_str_has_suffix(lower, ".svg") || g_str_has_suffix(lower, ".xpm");
-            gboolean likely_icon = strstr(lower, "icon") || strstr(lower, "logo");
-            if (image && (likely_icon || !found)) {
-                g_free(found);
-                found = g_strdup(item);
-                if (likely_icon) { g_free(lower); g_free(item); break; }
-            }
-            g_free(lower); g_free(item);
-        }
-        if (scan) g_dir_close(scan);
-        g_free(dir);
-    }
-    while (!g_queue_is_empty(&dirs)) g_free(g_queue_pop_head(&dirs));
-    if (found) {
-        g_free(template);
-        return found;
-    }
-    g_free(template);
-    return NULL;
 }
 
 static void load_package(App *app, const char *path);
@@ -280,7 +225,6 @@ static void load_package(App *app, const char *path) {
         gtk_label_set_text(GTK_LABEL(app->name), "Unknown application");
         gtk_label_set_text(GTK_LABEL(app->publisher), "Package details could not be read");
         gtk_label_set_text(GTK_LABEL(app->version), is_deb ? "Debian package" : "RPM package");
-        gtk_picture_set_filename(GTK_PICTURE(app->icon), ARCADE_ICON_PATH);
         gtk_widget_set_sensitive(app->install, TRUE);
         gtk_label_set_text(GTK_LABEL(app->status), "Package selected. The package manager will check its dependencies.");
         gtk_widget_set_visible(app->status, TRUE);
@@ -290,11 +234,6 @@ static void load_package(App *app, const char *path) {
 
     g_free(app->package_path); app->package_path = g_strdup(path);
     app->package_is_deb = is_deb;
-    g_free(app->icon_path); app->icon_path = extract_package_icon(path, is_deb);
-    if (app->icon_path)
-        gtk_picture_set_filename(GTK_PICTURE(app->icon), app->icon_path);
-    else
-        gtk_picture_set_filename(GTK_PICTURE(app->icon), ARCADE_ICON_PATH);
     gtk_label_set_text(GTK_LABEL(app->name), name);
     gtk_label_set_text(GTK_LABEL(app->publisher), publisher && *publisher ? publisher : "Unknown publisher");
     gtk_label_set_text(GTK_LABEL(app->version), version && *version ? version : "Version unknown");
@@ -396,19 +335,17 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_widget_set_vexpand(details, TRUE);
     gtk_box_append(GTK_BOX(root), details);
 
-    app->icon = gtk_picture_new_for_filename(ARCADE_ICON_PATH);
-    gtk_picture_set_content_fit(GTK_PICTURE(app->icon), GTK_CONTENT_FIT_CONTAIN);
-    gtk_widget_set_size_request(app->icon, 96, 96);
-    gtk_widget_set_halign(app->icon, GTK_ALIGN_CENTER);
-    gtk_widget_set_margin_bottom(app->icon, 10);
-    gtk_box_append(GTK_BOX(details), app->icon);
-
     app->name = centered_label("Choose a package", "title-1");
     gtk_box_append(GTK_BOX(details), app->name);
     app->publisher = centered_label("Open a .deb or .rpm file to view details", "dim-label");
     gtk_box_append(GTK_BOX(details), app->publisher);
     app->version = centered_label("", "dim-label");
     gtk_box_append(GTK_BOX(details), app->version);
+    GtkWidget *location_title = centered_label("INSTALL LOCATION", "caption-heading");
+    gtk_widget_set_margin_top(location_title, 12);
+    gtk_box_append(GTK_BOX(details), location_title);
+    GtkWidget *location = centered_label("System-wide · /", "dim-label");
+    gtk_box_append(GTK_BOX(details), location);
 
     char *platform = platform_description();
     GtkWidget *platform_label = centered_label(platform, "dim-label");
@@ -431,6 +368,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
 
     GtkWidget *cancel = gtk_button_new_with_label("Cancel");
     gtk_widget_add_css_class(cancel, "pill");
+    gtk_widget_add_css_class(cancel, "cancel-pill");
     gtk_widget_set_hexpand(cancel, TRUE);
     g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel), app);
     gtk_box_append(GTK_BOX(buttons), cancel);
@@ -447,6 +385,14 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_widget_set_sensitive(app->install, FALSE);
     g_signal_connect(app->install, "clicked", G_CALLBACK(on_install), app);
     gtk_box_append(GTK_BOX(buttons), app->install);
+
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(provider,
+        "button.cancel-pill { background-color: alpha(@theme_fg_color, 0.08); color: @theme_fg_color; border-color: transparent; }"
+        "button.cancel-pill:hover { background-color: alpha(@theme_fg_color, 0.15); }");
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+        GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
 
     gtk_window_present(GTK_WINDOW(app->window));
     g_object_set_data(G_OBJECT(application), "arcade-installer-app", app);
