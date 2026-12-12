@@ -20,6 +20,10 @@ typedef struct {
     GString *installer_output;
     guint log_escape_state;
     gboolean log_last_was_cr;
+    guint progress_timeout_id;
+    gboolean progress_has_report;
+    gint progress_reported, progress_estimate;
+    gint64 progress_reported_at, progress_estimate_at;
     gboolean package_is_deb, package_is_rpm, package_is_arch, package_is_tarball, pending_is_deb, pending_is_rpm, pending_is_arch, pending_is_tarball, installed, asked_tools, debtap_initialized;
     guint generation;
     GSubprocess *installer;
@@ -716,6 +720,44 @@ static char *last_line(const char *text) {
     return nonempty(line);
 }
 
+static void set_install_progress(App *app, gint value, gboolean approximate) {
+    value = CLAMP(value, 0, 99);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->status_spinner), value / 100.0);
+    char *label = g_strdup_printf(approximate ? "Installing… ~%d%%" : "Installing… %d%%", value);
+    gtk_label_set_text(GTK_LABEL(app->status), label);
+    g_free(label);
+}
+
+static gboolean install_progress_tick(gpointer data) {
+    App *app = data;
+    if (!app->installer) {
+        app->progress_timeout_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    gint64 now = g_get_monotonic_time();
+    gboolean report_is_fresh = app->progress_has_report && now - app->progress_reported_at < 3 * G_USEC_PER_SEC;
+    if (!report_is_fresh && app->progress_estimate < 95 &&
+        now - app->progress_estimate_at >= 2 * G_USEC_PER_SEC) {
+        app->progress_estimate++;
+        app->progress_estimate_at = now;
+    }
+
+    gboolean approximate = !report_is_fresh || app->progress_estimate > app->progress_reported;
+    gint value = app->progress_has_report
+        ? MAX(app->progress_estimate, app->progress_reported)
+        : app->progress_estimate;
+    set_install_progress(app, value, approximate);
+    return G_SOURCE_CONTINUE;
+}
+
+static void stop_install_progress(App *app) {
+    if (app->progress_timeout_id) {
+        g_source_remove(app->progress_timeout_id);
+        app->progress_timeout_id = 0;
+    }
+}
+
 static void install_finished(GObject *source, GAsyncResult *result, gpointer data) {
     App *app = data;
     char *out = NULL, *err_text = NULL;
@@ -725,6 +767,7 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     int exit_code = (ok && g_subprocess_get_if_exited(G_SUBPROCESS(source)))
         ? g_subprocess_get_exit_status(G_SUBPROCESS(source)) : -1;
 
+    stop_install_progress(app);
     gtk_widget_set_sensitive(app->install, TRUE);
     gtk_widget_set_sensitive(app->cancel, TRUE);
 
@@ -764,22 +807,26 @@ static void install_output_read(GObject *source, GAsyncResult *result, gpointer 
     if (n) {
         char *clean_chunk = g_strndup(chunk, n);
         append_installer_log(app, clean_chunk);
-        g_free(clean_chunk);
-        const char *pct = g_strrstr(app->installer_output->str, "%");
+        const char *pct = g_strrstr(clean_chunk, "%");
         if (pct) {
             const char *p = pct;
-            while (p > app->installer_output->str && g_ascii_isspace(p[-1])) p--;
+            while (p > clean_chunk && g_ascii_isspace(p[-1])) p--;
             const char *end = p;
-            while (p > app->installer_output->str && g_ascii_isdigit(p[-1])) p--;
+            while (p > clean_chunk && g_ascii_isdigit(p[-1])) p--;
             if (p < end) {
                 char *number = g_strndup(p, end - p);
-                int value = CLAMP(atoi(number), 0, 100);
-                gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->status_spinner), value / 100.0);
-                char *label = g_strdup_printf("Installing… %d%%", value);
-                gtk_label_set_text(GTK_LABEL(app->status), label);
-                g_free(label); g_free(number);
+                gint value = MIN(CLAMP(atoi(number), 0, 100), 99);
+                app->progress_has_report = TRUE;
+                app->progress_reported = value;
+                app->progress_reported_at = g_get_monotonic_time();
+                app->progress_estimate = MAX(app->progress_estimate, value);
+                app->progress_estimate_at = app->progress_reported_at;
+                set_install_progress(app, MAX(app->progress_estimate, value),
+                                     app->progress_estimate > value);
+                g_free(number);
             }
         }
+        g_free(clean_chunk);
     }
     gboolean eof = n == 0;
     g_bytes_unref(bytes);
@@ -883,6 +930,33 @@ static void rpmextract_ready(GObject *source, GAsyncResult *result, gpointer dat
     on_install(NULL, app);
 }
 
+/* Drop Debian version syntax and map common Electron runtime deps to Arch names. */
+static const char *DEBTAP_CONVERT_SCRIPT =
+    "set -e; "
+    "command -v debtap >/dev/null || { echo 'debtap is missing; install it before retrying.' >&2; exit 1; }; "
+    "d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; "
+    "cp \"$(command -v debtap)\" \"$d/debtap-convert\"; cd \"$d\"; "
+    "sed -i '/^if \\[\\[ ! \\$(ls \\/var\\/cache\\/pkgfile/s/.*/if false; then/' ./debtap-convert; "
+    "chmod +x ./debtap-convert; "
+    "TERM=xterm-256color ./debtap-convert -Q -w -o \"$d\" \"$1\"; "
+    "p=$(find \"$d\" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); "
+    "test -n \"$p\" || { echo 'debtap did not create an Arch package.' >&2; exit 1; }; "
+    "mkdir \"$d/repack\"; tar --zstd -xf \"$p\" -C \"$d/repack\"; "
+    "sed -i "
+    "-e 's|^depend = gtk$|depend = gtk3|' "
+    "-e 's|^depend = gtk[<>=].*$|depend = gtk3|' "
+    "-e 's|^depend = libgtk-3-0$|depend = gtk3|' "
+    "-e 's|^depend = libusb[-0-9].*$|depend = libusb|' "
+    "-e 's|^depend = libx11[-0-9].*$|depend = libx11|' "
+    "-e 's|^depend = libxcomposite[-0-9].*$|depend = libxcomposite|' "
+    "-e 's|^depend = libxdamage[-0-9].*$|depend = libxdamage|' "
+    "-e 's|^depend = nspr[-0-9].*$|depend = nspr|' "
+    "-e 's|^depend = nss[-0-9].*$|depend = nss|' \"$d/repack/.PKGINFO\"; "
+    "cd \"$d/repack\"; "
+    "bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' * .PKGINFO .INSTALL 2>/dev/null; "
+    "tar --zstd -cf \"$d/fixed.pkg.tar.zst\" --transform='s,^[.]/,,' .; "
+    "pacman -U --noconfirm \"$d/fixed.pkg.tar.zst\"";
+
 static void debtap_dialog_response(AdwAlertDialog *dialog, const char *response, gpointer data) {
     (void)dialog;
     App *app = data;
@@ -973,7 +1047,7 @@ static void on_install(GtkButton *button, gpointer data) {
             ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
             : app->package_is_rpm
             ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; if command -v rpmextract.sh >/dev/null; then rpmextract.sh -C \"$d/root\" \"$1\"; else rpm2cpio \"$1\" | (cd \"$d/root\" && cpio -idm --quiet --no-absolute-filenames); fi; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
-            : "set -e; command -v debtap >/dev/null || { echo 'debtap is missing; install it before retrying.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cp \"$(command -v debtap)\" \"$d/debtap-convert\"; cd \"$d\"; sed -i '/^if \\[\\[ ! \\$(ls \\/var\\/cache\\/pkgfile/s/.*/if false; then/' ./debtap-convert; chmod +x ./debtap-convert; TERM=xterm-256color ./debtap-convert -Q -o \"$d\" \"$1\"; p=$(find \"$d\" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\" || { echo 'debtap did not create an Arch package.' >&2; exit 1; }; pacman -U --noconfirm \"$p\"";
+            : DEBTAP_CONVERT_SCRIPT;
         g_ptr_array_add(a, g_str_equal(mgr, "pacman") && !app->package_is_arch && !app->package_is_tarball ? "bash" : "sh");
         g_ptr_array_add(a, "-c");
         g_ptr_array_add(a, (gpointer)script);
@@ -1010,7 +1084,13 @@ static void on_install(GtkButton *button, gpointer data) {
     app->installer_output = g_string_new(NULL);
     app->log_escape_state = 0;
     app->log_last_was_cr = FALSE;
+    app->progress_has_report = FALSE;
+    app->progress_reported = 0;
+    app->progress_estimate = 0;
+    app->progress_reported_at = 0;
+    app->progress_estimate_at = g_get_monotonic_time();
     set_status(app, "Installing… 0%", TRUE, FALSE);
+    app->progress_timeout_id = g_timeout_add_seconds(1, install_progress_tick, app);
     g_input_stream_read_bytes_async(g_subprocess_get_stdout_pipe(app->installer), 4096,
         G_PRIORITY_DEFAULT, NULL, install_output_read, app);
 }
