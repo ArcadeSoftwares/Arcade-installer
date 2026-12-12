@@ -8,6 +8,8 @@ typedef struct {
     GtkWidget *name;
     GtkWidget *publisher;
     GtkWidget *version;
+    GtkWidget *description;
+    GtkWidget *architecture;
     GtkWidget *progress;
     GtkWidget *status;
     GtkWidget *install;
@@ -112,6 +114,31 @@ static char *run_query(char **argv) {
     return valid;
 }
 
+static char *query_deb_field(const char *path, const char *field) {
+    char *args[] = { "dpkg-deb", "-f", (char *)path, (char *)field, NULL };
+    return run_query(args);
+}
+
+static char *readable_package_name(const char *path) {
+    char *base = g_path_get_basename(path);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = '\0';
+    char *cut = strrchr(base, '_');
+    if (cut) *cut = '\0';
+    for (char *p = base; *p; p++) if (*p == '_' || *p == '-') *p = ' ';
+    char *valid = g_utf8_make_valid(base, -1);
+    g_free(base);
+    if (*valid) {
+        const char *rest = g_utf8_next_char(valid);
+        char *upper_first = g_utf8_strup(valid, rest - valid);
+        char *upper = g_strconcat(upper_first, rest, NULL);
+        g_free(upper_first);
+        g_free(valid);
+        return upper;
+    }
+    return valid;
+}
+
 static void load_package(App *app, const char *path);
 
 static void inspector_tools_done(GObject *source, GAsyncResult *result, gpointer data) {
@@ -195,40 +222,43 @@ static void load_package(App *app, const char *path) {
     g_free(app->package_path); app->package_path = g_strdup(path);
     app->package_is_deb = is_deb;
     gboolean tools_missing = is_deb ? !g_find_program_in_path("dpkg-deb") :
-        (!g_find_program_in_path("rpm2cpio") || !g_find_program_in_path("cpio"));
+        (!g_find_program_in_path("rpm") || !g_find_program_in_path("rpm2cpio") ||
+         !g_find_program_in_path("cpio"));
     if (tools_missing) {
         ask_to_install_tools(app);
         return;
     }
 
-    char *name = NULL, *version = NULL, *publisher = NULL;
+    char *name = NULL, *version = NULL, *publisher = NULL, *description = NULL, *architecture = NULL;
     if (is_deb) {
-        char *args[] = { "dpkg-deb", "-f", (char *)path, "Package", "Version", "Maintainer", NULL };
-        char *metadata = run_query(args);
-        if (metadata) {
-            char **lines = g_strsplit(metadata, "\n", 3);
-            name = g_strdup(lines[0]); version = g_strdup(lines[1]); publisher = g_strdup(lines[2]);
-            g_strfreev(lines); g_free(metadata);
-        }
+        name = query_deb_field(path, "Package");
+        version = query_deb_field(path, "Version");
+        publisher = query_deb_field(path, "Maintainer");
+        architecture = query_deb_field(path, "Architecture");
+        description = query_deb_field(path, "Description");
     } else {
-        char *args[] = { "rpm", "-qp", "--qf", "%{NAME}\n%{VERSION}-%{RELEASE}\n%{VENDOR}", (char *)path, NULL };
+        char *args[] = { "rpm", "-qp", "--qf", "%{NAME}\n%{VERSION}-%{RELEASE}\n%{VENDOR}\n%{ARCH}\n%{SUMMARY}", (char *)path, NULL };
         char *metadata = run_query(args);
         if (metadata) {
-            char **lines = g_strsplit(metadata, "\n", 3);
+            char **lines = g_strsplit(metadata, "\n", 5);
             name = g_strdup(lines[0]); version = g_strdup(lines[1]); publisher = g_strdup(lines[2]);
+            architecture = g_strdup(lines[3]); description = g_strdup(lines[4]);
             g_strfreev(lines); g_free(metadata);
         }
     }
     if (!name || !*name) {
+        g_free(name); name = readable_package_name(path);
         g_free(app->package_path); app->package_path = g_strdup(path);
         app->package_is_deb = is_deb;
-        gtk_label_set_text(GTK_LABEL(app->name), "Unknown application");
-        gtk_label_set_text(GTK_LABEL(app->publisher), "Package details could not be read");
-        gtk_label_set_text(GTK_LABEL(app->version), is_deb ? "Debian package" : "RPM package");
+        gtk_label_set_text(GTK_LABEL(app->name), name);
+        gtk_label_set_text(GTK_LABEL(app->publisher), "Publisher details unavailable");
+        gtk_label_set_text(GTK_LABEL(app->version), is_deb ? "Debian package · version unavailable" : "RPM package · version unavailable");
+        gtk_label_set_text(GTK_LABEL(app->architecture), "Architecture unavailable");
+        gtk_label_set_text(GTK_LABEL(app->description), "Package metadata could not be read; the package manager will verify it before installation.");
         gtk_widget_set_sensitive(app->install, TRUE);
-        gtk_label_set_text(GTK_LABEL(app->status), "Package selected. The package manager will check its dependencies.");
+        gtk_label_set_text(GTK_LABEL(app->status), "Ready to install. Dependencies will be resolved by your package manager.");
         gtk_widget_set_visible(app->status, TRUE);
-        g_free(name); g_free(version); g_free(publisher);
+        g_free(name); g_free(version); g_free(publisher); g_free(description); g_free(architecture);
         return;
     }
 
@@ -237,10 +267,12 @@ static void load_package(App *app, const char *path) {
     gtk_label_set_text(GTK_LABEL(app->name), name);
     gtk_label_set_text(GTK_LABEL(app->publisher), publisher && *publisher ? publisher : "Unknown publisher");
     gtk_label_set_text(GTK_LABEL(app->version), version && *version ? version : "Version unknown");
-    gtk_label_set_text(GTK_LABEL(app->status), "Package details loaded. Ready to install.");
+    gtk_label_set_text(GTK_LABEL(app->architecture), architecture && *architecture ? architecture : "Architecture unavailable");
+    gtk_label_set_text(GTK_LABEL(app->description), description && *description ? description : "No package description provided.");
+    gtk_label_set_text(GTK_LABEL(app->status), "Ready to install. Dependencies will be resolved by your package manager.");
     gtk_widget_set_visible(app->status, TRUE);
     gtk_widget_set_sensitive(app->install, TRUE);
-    g_free(name); g_free(version); g_free(publisher);
+    g_free(name); g_free(version); g_free(publisher); g_free(description); g_free(architecture);
 }
 
 static void on_package_selected(GObject *source, GAsyncResult *result, gpointer data) {
@@ -312,7 +344,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     App *app = g_new0(App, 1);
     app->window = adw_application_window_new(GTK_APPLICATION(application));
     gtk_window_set_title(GTK_WINDOW(app->window), "Arcade Installer");
-    gtk_window_set_default_size(GTK_WINDOW(app->window), 400, 500);
+    gtk_window_set_default_size(GTK_WINDOW(app->window), 400, 570);
     gtk_window_set_resizable(GTK_WINDOW(app->window), FALSE);
 
     AdwToolbarView *toolbar = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
@@ -335,12 +367,23 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_widget_set_vexpand(details, TRUE);
     gtk_box_append(GTK_BOX(root), details);
 
+    GtkWidget *package_icon = gtk_image_new_from_icon_name("application-x-executable-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(package_icon), 56);
+    gtk_widget_set_halign(package_icon, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_bottom(package_icon, 8);
+    gtk_box_append(GTK_BOX(details), package_icon);
+
     app->name = centered_label("Choose a package", "title-1");
     gtk_box_append(GTK_BOX(details), app->name);
     app->publisher = centered_label("Open a .deb or .rpm file to view details", "dim-label");
     gtk_box_append(GTK_BOX(details), app->publisher);
     app->version = centered_label("", "dim-label");
     gtk_box_append(GTK_BOX(details), app->version);
+    app->architecture = centered_label("", "dim-label");
+    gtk_box_append(GTK_BOX(details), app->architecture);
+    app->description = centered_label("", "dim-label");
+    gtk_widget_set_margin_top(app->description, 6);
+    gtk_box_append(GTK_BOX(details), app->description);
     GtkWidget *location_title = centered_label("INSTALL LOCATION", "caption-heading");
     gtk_widget_set_margin_top(location_title, 12);
     gtk_box_append(GTK_BOX(details), location_title);
