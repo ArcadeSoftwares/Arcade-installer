@@ -13,9 +13,14 @@ typedef struct {
     GtkWidget *name, *publisher, *meta, *description;
     GtkWidget *loading_spinner, *loading_label;
     GtkWidget *status_box, *status_spinner, *status;
-    GtkWidget *cancel, *install;
+    GtkWidget *cancel, *install, *log_button;
+    GtkWidget *log_window;
+    GtkTextBuffer *log_buffer;
     char *package_path, *pending_path, *icon_dir;
-    gboolean package_is_deb, package_is_rpm, package_is_arch, package_is_tarball, pending_is_deb, pending_is_rpm, pending_is_arch, pending_is_tarball, installed, asked_tools;
+    GString *installer_output;
+    guint log_escape_state;
+    gboolean log_last_was_cr;
+    gboolean package_is_deb, package_is_rpm, package_is_arch, package_is_tarball, pending_is_deb, pending_is_rpm, pending_is_arch, pending_is_tarball, installed, asked_tools, debtap_initialized;
     guint generation;
     GSubprocess *installer;
 } App;
@@ -40,6 +45,35 @@ static gboolean has_program(const char *name) {
     gboolean found = p != NULL;
     g_free(p);
     return found;
+}
+
+static gboolean debtap_cache_ready(void) {
+    gboolean pkgfile_db = FALSE;
+    GDir *dir = g_dir_open("/var/cache/pkgfile", 0, NULL);
+    if (dir) {
+        const char *entry;
+        while ((entry = g_dir_read_name(dir))) {
+            if (g_str_has_suffix(entry, ".files") || strstr(entry, ".files.")) {
+                pkgfile_db = TRUE;
+                break;
+            }
+        }
+        g_dir_close(dir);
+    }
+    const char *required[] = {
+        "/var/cache/debtap/debian-main-packages-files",
+        "/var/cache/debtap/debian-non-free-packages-files",
+        "/var/cache/debtap/debian-contrib-packages-files",
+        "/var/cache/debtap/ubuntu-packages-files",
+        "/var/cache/debtap/extended-base-packages-list",
+        "/var/cache/debtap/aur-packages",
+        "/var/cache/debtap/virtual-packages",
+        NULL
+    };
+    if (!pkgfile_db) return FALSE;
+    for (guint i = 0; required[i]; i++)
+        if (!g_file_test(required[i], G_FILE_TEST_IS_REGULAR)) return FALSE;
+    return TRUE;
 }
 
 static char *nonempty(char *s) {
@@ -378,6 +412,91 @@ static void set_status(App *app, const char *text, gboolean busy, gboolean error
     if (error) gtk_widget_add_css_class(app->status, "error");
     else gtk_widget_remove_css_class(app->status, "error");
     if (text) gtk_label_set_text(GTK_LABEL(app->status), text);
+    if (app->log_button) gtk_widget_set_visible(app->log_button, busy || (app->installer_output && app->installer_output->len));
+}
+
+static void show_install_log(GtkButton *button, gpointer data) {
+    (void)button;
+    App *app = data;
+    if (app->log_window) {
+        gtk_window_present(GTK_WINDOW(app->log_window));
+        return;
+    }
+    app->log_window = gtk_window_new();
+    g_object_add_weak_pointer(G_OBJECT(app->log_window), (gpointer *)&app->log_window);
+    gtk_window_set_title(GTK_WINDOW(app->log_window), "Installer Log");
+    gtk_window_set_default_size(GTK_WINDOW(app->log_window), 560, 360);
+    gtk_window_set_transient_for(GTK_WINDOW(app->log_window), GTK_WINDOW(app->window));
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    GtkWidget *view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    app->log_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    g_object_add_weak_pointer(G_OBJECT(app->log_buffer), (gpointer *)&app->log_buffer);
+    if (app->installer_output && app->installer_output->len)
+        gtk_text_buffer_set_text(app->log_buffer, app->installer_output->str, -1);
+    else
+        gtk_text_buffer_set_text(app->log_buffer, "Waiting for installer output…", -1);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+    gtk_window_set_child(GTK_WINDOW(app->log_window), scroll);
+    gtk_window_present(GTK_WINDOW(app->log_window));
+}
+
+static void append_installer_log(App *app, const char *text) {
+    if (!text || !*text) return;
+    if (!app->installer_output) app->installer_output = g_string_new(NULL);
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (app->log_escape_state == 1) {
+            if (*p == '[') app->log_escape_state = 2;       /* CSI */
+            else if (*p == ']') app->log_escape_state = 3;  /* OSC */
+            else if (*p >= 0x20 && *p <= 0x2f) app->log_escape_state = 5; /* ESC intermediate */
+            else app->log_escape_state = 0;                 /* single ESC */
+            continue;
+        }
+        if (app->log_escape_state == 2) {
+            if (*p >= 0x40 && *p <= 0x7e) app->log_escape_state = 0;
+            continue;
+        }
+        if (app->log_escape_state == 3) {
+            if (*p == '\a') app->log_escape_state = 0;
+            else if (*p == 0x1b) app->log_escape_state = 4;
+            continue;
+        }
+        if (app->log_escape_state == 4) {
+            app->log_escape_state = *p == '\\' ? 0 : 3;
+            continue;
+        }
+        if (app->log_escape_state == 5) {
+            if (*p >= 0x30 && *p <= 0x7e) app->log_escape_state = 0;
+            continue;
+        }
+        if (*p == 0x1b) { app->log_escape_state = 1; continue; }
+        if (*p == '\r') {
+            if (!app->installer_output->len || app->installer_output->str[app->installer_output->len - 1] != '\n')
+                g_string_append_c(app->installer_output, '\n');
+            app->log_last_was_cr = TRUE;
+        } else if (*p == '\n' && app->log_last_was_cr) {
+            app->log_last_was_cr = FALSE;
+        } else if (*p == '\n' || *p == '\t' || (*p >= 0x20 && *p != 0x7f)) {
+            g_string_append_c(app->installer_output, (char)*p);
+            app->log_last_was_cr = FALSE;
+        } else {
+            app->log_last_was_cr = FALSE;
+        }
+    }
+    if (app->installer_output->len > 32768)
+        g_string_erase(app->installer_output, 0, app->installer_output->len - 32768);
+    if (app->log_buffer) {
+        char *valid = g_utf8_make_valid(app->installer_output->str, app->installer_output->len);
+        gtk_text_buffer_set_text(app->log_buffer, valid, -1);
+        g_free(valid);
+        GtkTextIter end;
+        gtk_text_buffer_get_end_iter(app->log_buffer, &end);
+        gtk_text_buffer_place_cursor(app->log_buffer, &end);
+    }
+    if (app->log_button) gtk_widget_set_visible(app->log_button, TRUE);
 }
 
 static const char *find_manager(gboolean is_deb, gboolean is_rpm) {
@@ -601,8 +720,7 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     App *app = data;
     char *out = NULL, *err_text = NULL;
     GError *error = NULL;
-    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                                       &out, &err_text, &error);
+    gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error);
     gboolean success = ok && g_subprocess_get_successful(G_SUBPROCESS(source));
     int exit_code = (ok && g_subprocess_get_if_exited(G_SUBPROCESS(source)))
         ? g_subprocess_get_exit_status(G_SUBPROCESS(source)) : -1;
@@ -620,7 +738,7 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     } else if (exit_code == 127) {
         set_status(app, "Authentication failed. Please try again.", FALSE, TRUE);
     } else {
-        char *detail = last_line(err_text && *err_text ? err_text : out);
+        char *detail = last_line(err_text && *err_text ? err_text : out ? out : app->installer_output ? app->installer_output->str : NULL);
         set_status(app, detail ? detail : (error ? error->message : "The package could not be installed."),
                    FALSE, TRUE);
         g_free(detail);
@@ -631,6 +749,44 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     g_clear_object(&app->installer);
 }
 
+static void install_output_read(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    GBytes *bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, &error);
+    if (!bytes) {
+        append_installer_log(app, error ? error->message : "Could not read installer output.");
+        g_clear_error(&error);
+        g_subprocess_wait_async(app->installer, NULL, install_finished, app);
+        return;
+    }
+    gsize n = 0;
+    const char *chunk = g_bytes_get_data(bytes, &n);
+    if (n) {
+        char *clean_chunk = g_strndup(chunk, n);
+        append_installer_log(app, clean_chunk);
+        g_free(clean_chunk);
+        const char *pct = g_strrstr(app->installer_output->str, "%");
+        if (pct) {
+            const char *p = pct;
+            while (p > app->installer_output->str && g_ascii_isspace(p[-1])) p--;
+            const char *end = p;
+            while (p > app->installer_output->str && g_ascii_isdigit(p[-1])) p--;
+            if (p < end) {
+                char *number = g_strndup(p, end - p);
+                int value = CLAMP(atoi(number), 0, 100);
+                gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->status_spinner), value / 100.0);
+                char *label = g_strdup_printf("Installing… %d%%", value);
+                gtk_label_set_text(GTK_LABEL(app->status), label);
+                g_free(label); g_free(number);
+            }
+        }
+    }
+    gboolean eof = n == 0;
+    g_bytes_unref(bytes);
+    if (eof) g_subprocess_wait_async(app->installer, NULL, install_finished, app);
+    else g_input_stream_read_bytes_async(G_INPUT_STREAM(source), 4096, G_PRIORITY_DEFAULT, NULL, install_output_read, app);
+}
+
 static void debtap_install_done(GObject *source, GAsyncResult *result, gpointer data) {
     App *app = data;
     GError *error = NULL;
@@ -638,6 +794,8 @@ static void debtap_install_done(GObject *source, GAsyncResult *result, gpointer 
     gboolean communicated = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &out, &err, &error);
     gboolean ok = communicated && g_subprocess_get_successful(G_SUBPROCESS(source));
     g_clear_object(&app->installer);
+    append_installer_log(app, out);
+    append_installer_log(app, err);
     if (!ok) {
         char *detail = last_line(err && *err ? err : out);
         set_status(app, detail ? detail : error ? error->message : "Could not install debtap with the AUR helper.", FALSE, TRUE);
@@ -646,16 +804,7 @@ static void debtap_install_done(GObject *source, GAsyncResult *result, gpointer 
         return;
     }
     g_free(out); g_free(err);
-    /* debtap's package database must be initialized before conversion. */
-    char *argv[] = { "pkexec", "debtap", "-u", NULL };
-    app->installer = g_subprocess_newv((const char * const *)argv,
-        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
-    if (!app->installer) {
-        set_status(app, error->message, FALSE, TRUE);
-        g_clear_error(&error);
-        return;
-    }
-    g_subprocess_wait_async(app->installer, NULL, debtap_update_done, app);
+    on_install(NULL, app);
 }
 
 static void debtap_update_done(GObject *source, GAsyncResult *result, gpointer data) {
@@ -665,24 +814,72 @@ static void debtap_update_done(GObject *source, GAsyncResult *result, gpointer d
                   g_subprocess_get_successful(G_SUBPROCESS(source));
     g_clear_object(&app->installer);
     if (!ok) {
+        if (app->installer_output) {
+            g_string_append_printf(app->installer_output, "\nInitialization failed: %s\n",
+                                   error ? error->message : "debtap exited with an error");
+            if (app->log_buffer) gtk_text_buffer_set_text(app->log_buffer, app->installer_output->str, -1);
+        }
         set_status(app, error ? error->message : "Could not initialize debtap.", FALSE, TRUE);
         g_clear_error(&error);
         return;
     }
+    app->debtap_initialized = TRUE;
     on_install(NULL, app);
+}
+
+static void debtap_log_read(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    GBytes *bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, &error);
+    if (!bytes) {
+        if (error) {
+            if (!app->installer_output) app->installer_output = g_string_new(NULL);
+            g_string_append_printf(app->installer_output, "\nRead error: %s", error->message);
+            g_clear_error(&error);
+        }
+        g_subprocess_wait_async(app->installer, NULL, debtap_update_done, app);
+        return;
+    }
+    gsize size = 0;
+    const char *data_bytes = g_bytes_get_data(bytes, &size);
+    if (size) {
+        char *chunk = g_strndup(data_bytes, size);
+        append_installer_log(app, chunk);
+        g_free(chunk);
+        if (app->log_buffer) {
+            char *valid = g_utf8_make_valid(app->installer_output->str, app->installer_output->len);
+            gtk_text_buffer_set_text(app->log_buffer, valid, -1);
+            g_free(valid);
+            GtkTextIter end;
+            gtk_text_buffer_get_end_iter(app->log_buffer, &end);
+            gtk_text_buffer_place_cursor(app->log_buffer, &end);
+        }
+        if (app->log_button) gtk_widget_set_visible(app->log_button, TRUE);
+    }
+    gboolean eof = size == 0;
+    g_bytes_unref(bytes);
+    if (eof) g_subprocess_wait_async(app->installer, NULL, debtap_update_done, app);
+    else g_input_stream_read_bytes_async(G_INPUT_STREAM(source), 4096, G_PRIORITY_DEFAULT,
+                                         NULL, debtap_log_read, app);
 }
 
 static void rpmextract_ready(GObject *source, GAsyncResult *result, gpointer data) {
     App *app = data;
     GError *error = NULL;
-    gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error) &&
-                  g_subprocess_get_successful(G_SUBPROCESS(source));
+    char *out = NULL, *err = NULL;
+    gboolean communicated = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &out, &err, &error);
+    gboolean ok = communicated && g_subprocess_get_successful(G_SUBPROCESS(source));
     g_clear_object(&app->installer);
+    append_installer_log(app, out);
+    append_installer_log(app, err);
     if (!ok) {
-        set_status(app, error ? error->message : "Could not install rpmextract.", FALSE, TRUE);
+        char *detail = last_line(err && *err ? err : out);
+        set_status(app, detail ? detail : error ? error->message : "Could not install rpmextract.", FALSE, TRUE);
+        g_free(detail); g_free(out); g_free(err);
         g_clear_error(&error);
         return;
     }
+    g_free(out); g_free(err);
     on_install(NULL, app);
 }
 
@@ -690,11 +887,11 @@ static void debtap_dialog_response(AdwAlertDialog *dialog, const char *response,
     (void)dialog;
     App *app = data;
     if (!g_str_equal(response, "install")) return;
-    const char *script = "set -e; pkexec pacman -S --needed --noconfirm git base-devel; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; git clone https://aur.archlinux.org/debtap.git \"$d/debtap\"; cd \"$d/debtap\"; makepkg --nodeps --noconfirm; p=$(find . -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\"; pkexec pacman -U --noconfirm \"$p\"";
+    const char *script = "set -e; pkexec pacman -S --needed --noconfirm git base-devel; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; git clone https://aur.archlinux.org/debtap.git \"$d/debtap\"; cd \"$d/debtap\"; makepkg --nodeps --noconfirm; p=$(find \"$d/debtap\" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\"; pkexec pacman -U --noconfirm \"$p\"";
     char *argv[] = { "bash", "-c", (char *)script, NULL };
     GError *error = NULL;
     app->installer = g_subprocess_newv((const char * const *)argv,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
     if (!app->installer) {
         set_status(app, error->message, FALSE, TRUE);
         g_clear_error(&error);
@@ -713,20 +910,45 @@ static void on_install(GtkButton *button, gpointer data) {
     const char *mgr = find_manager(app->package_is_deb, app->package_is_rpm);
     if (!mgr) return;
 
-    if (g_str_equal(mgr, "pacman") && app->package_is_rpm && !has_program("rpmextract.sh")) {
-        char *argv[] = { "pkexec", "pacman", "-S", "--needed", "--noconfirm", "rpmextract", NULL };
+    if (g_str_equal(mgr, "pacman") && app->package_is_rpm &&
+        !has_program("rpmextract.sh") && !has_program("rpm2cpio")) {
+        char *argv[] = { "pkexec", "env", "TERM=xterm-256color", "pacman", "-S", "--needed", "--noconfirm", "rpm-tools", "cpio", NULL };
         GError *error = NULL;
         app->installer = g_subprocess_newv((const char * const *)argv,
-            G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
         if (!app->installer) {
             set_status(app, error->message, FALSE, TRUE);
             g_clear_error(&error);
             return;
         }
         set_status(app, "Installing RPM conversion tools…", TRUE, FALSE);
-        g_subprocess_wait_async(app->installer, NULL, rpmextract_ready, app);
+        g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, rpmextract_ready, app);
         return;
     }
+
+    if (g_str_equal(mgr, "pacman") && app->package_is_deb && has_program("debtap") &&
+        !app->debtap_initialized && !debtap_cache_ready()) {
+        const char *update_script = "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cp \"$(command -v debtap)\" \"$d/debtap\"; sed -i 's/^[[:space:]]*ubuntu_latest_stable_version=.*/            ubuntu_latest_stable_version=noble/' \"$d/debtap\"; chmod +x \"$d/debtap\"; TERM=xterm-256color \"$d/debtap\" -u";
+        char *argv[] = { "pkexec", "env", "TERM=xterm-256color", "bash", "-c", (char *)update_script, NULL };
+        GError *error = NULL;
+        app->installer = g_subprocess_newv((const char * const *)argv,
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
+        if (!app->installer) {
+            set_status(app, error->message, FALSE, TRUE);
+            g_clear_error(&error);
+            return;
+        }
+        if (app->installer_output) g_string_free(app->installer_output, TRUE);
+        app->installer_output = g_string_new(NULL);
+        app->log_escape_state = 0;
+        app->log_last_was_cr = FALSE;
+        set_status(app, "Initializing debtap…", TRUE, FALSE);
+        g_input_stream_read_bytes_async(g_subprocess_get_stdout_pipe(app->installer), 4096,
+            G_PRIORITY_DEFAULT, NULL, debtap_log_read, app);
+        return;
+    }
+    if (g_str_equal(mgr, "pacman") && app->package_is_deb && debtap_cache_ready())
+        app->debtap_initialized = TRUE;
 
     if (g_str_equal(mgr, "pacman") && app->package_is_deb && !has_program("debtap")) {
         AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Install conversion tool?",
@@ -748,10 +970,10 @@ static void on_install(GtkButton *button, gpointer data) {
         g_ptr_array_add(a, app->package_path);
     } else if (g_str_equal(mgr, "pacman")) {
         const char *script = app->package_is_tarball
-            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
             : app->package_is_rpm
-            ? "set -e; command -v rpmextract.sh >/dev/null || { echo 'rpmextract.sh is missing; install the rpmextract package.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; rpmextract.sh -C \"$d/root\" \"$1\"; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
-            : "set -e; command -v debtap >/dev/null || { echo 'debtap is missing; install and initialize debtap, then retry.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cd \"$d\"; debtap -q \"$1\"; p=$(find . -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\" || { echo 'debtap did not create an Arch package.' >&2; exit 1; }; pacman -U --noconfirm \"$p\"";
+            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; if command -v rpmextract.sh >/dev/null; then rpmextract.sh -C \"$d/root\" \"$1\"; else rpm2cpio \"$1\" | (cd \"$d/root\" && cpio -idm --quiet --no-absolute-filenames); fi; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" --transform='s,^[.]/,,' .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+            : "set -e; command -v debtap >/dev/null || { echo 'debtap is missing; install it before retrying.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cp \"$(command -v debtap)\" \"$d/debtap-convert\"; cd \"$d\"; sed -i '/^if \\[\\[ ! \\$(ls \\/var\\/cache\\/pkgfile/s/.*/if false; then/' ./debtap-convert; chmod +x ./debtap-convert; TERM=xterm-256color ./debtap-convert -Q -o \"$d\" \"$1\"; p=$(find \"$d\" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\" || { echo 'debtap did not create an Arch package.' >&2; exit 1; }; pacman -U --noconfirm \"$p\"";
         g_ptr_array_add(a, g_str_equal(mgr, "pacman") && !app->package_is_arch && !app->package_is_tarball ? "bash" : "sh");
         g_ptr_array_add(a, "-c");
         g_ptr_array_add(a, (gpointer)script);
@@ -775,7 +997,7 @@ static void on_install(GtkButton *button, gpointer data) {
 
     GError *error = NULL;
     app->installer = g_subprocess_newv((const char * const *)argv,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
     g_free(argv);
     if (!app->installer) {
         set_status(app, error->message, FALSE, TRUE);
@@ -784,13 +1006,20 @@ static void on_install(GtkButton *button, gpointer data) {
     }
     gtk_widget_set_sensitive(app->install, FALSE);
     gtk_widget_set_sensitive(app->cancel, FALSE);
-    set_status(app, "Installing…", TRUE, FALSE);
-    g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, install_finished, app);
+    if (app->installer_output) g_string_free(app->installer_output, TRUE);
+    app->installer_output = g_string_new(NULL);
+    app->log_escape_state = 0;
+    app->log_last_was_cr = FALSE;
+    set_status(app, "Installing… 0%", TRUE, FALSE);
+    g_input_stream_read_bytes_async(g_subprocess_get_stdout_pipe(app->installer), 4096,
+        G_PRIORITY_DEFAULT, NULL, install_output_read, app);
 }
 
 static void on_cancel(GtkButton *button, gpointer data) {
     (void)button;
-    gtk_window_close(GTK_WINDOW(((App *)data)->window));
+    App *app = data;
+    if (app->installer) g_subprocess_force_exit(app->installer);
+    gtk_window_close(GTK_WINDOW(app->window));
 }
 
 /* ---------- file selection ---------- */
@@ -998,16 +1227,23 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(page), app->description);
     gtk_box_append(GTK_BOX(page), spacer());
 
-    app->status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    app->status_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_halign(app->status_box, GTK_ALIGN_CENTER);
     gtk_widget_set_margin_bottom(app->status_box, 16);
     app->status_spinner = gtk_progress_bar_new();
-    gtk_widget_set_size_request(app->status_spinner, 120, 6);
+    gtk_widget_set_size_request(app->status_spinner, 220, 8);
     gtk_box_append(GTK_BOX(app->status_box), app->status_spinner);
     app->status = label_new("", "dim-label", 38);
+    gtk_widget_set_margin_top(app->status, 2);
     gtk_label_set_lines(GTK_LABEL(app->status), 2);
     gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
     gtk_box_append(GTK_BOX(app->status_box), app->status);
+    app->log_button = gtk_button_new_with_label("View Log");
+    gtk_widget_add_css_class(app->log_button, "flat");
+    gtk_widget_set_halign(app->log_button, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(app->log_button, FALSE);
+    g_signal_connect(app->log_button, "clicked", G_CALLBACK(show_install_log), app);
+    gtk_box_append(GTK_BOX(app->status_box), app->log_button);
     gtk_widget_set_visible(app->status_box, FALSE);
     gtk_box_append(GTK_BOX(page), app->status_box);
 
