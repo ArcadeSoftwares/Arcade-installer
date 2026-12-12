@@ -18,22 +18,6 @@ case "${1:-}" in
   --install)
     command -v pkg-config >/dev/null || { echo "pkg-config is required" >&2; exit 1; }
     command -v sudo >/dev/null || { echo "sudo is required for system installation" >&2; exit 1; }
-    echo "Removing previous Arcade Installer Python installation..."
-    sudo rm -rf /opt/arcade-installer
-    sudo rm -f \
-      /usr/bin/arcade-installer \
-      /usr/share/icons/hicolor/256x256/apps/arcade-installer.png \
-      /usr/share/applications/arcade-installer.desktop \
-      /usr/local/bin/arcade-installer \
-      /usr/local/share/arcade-installer/arcade-installer \
-      /usr/local/share/arcade-installer/arcade-installer.png \
-      /usr/local/share/applications/arcade-installer.desktop \
-      /usr/local/share/applications/com.arcade.Installer.desktop \
-      /usr/local/share/icons/hicolor/256x256/apps/arcade-installer.png
-    rm -f \
-      "$HOME/.local/bin/arcade-installer" \
-      "$HOME/.local/share/applications/arcade-installer.desktop" \
-      "$HOME/.local/share/icons/hicolor/256x256/apps/arcade-installer.png"
     mkdir -p build/tmp
     export TMPDIR="$PWD/build/tmp"
     cc -pipe -Wall -Wextra -O2 \
@@ -55,7 +39,7 @@ Terminal=false
 Categories=System;Utility;
 StartupNotify=true
 StartupWMClass=com.arcade.Installer
-MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-rpm;
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-rpm;application/vnd.appimage;application/x-archlinux-package;
 EOF
     if command -v update-desktop-database >/dev/null; then
       sudo update-desktop-database /usr/local/share/applications || true
