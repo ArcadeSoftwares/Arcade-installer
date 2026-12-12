@@ -15,12 +15,12 @@ typedef struct {
     GtkWidget *status_box, *status_spinner, *status;
     GtkWidget *cancel, *install;
     char *package_path, *pending_path, *icon_dir;
-    gboolean package_is_deb, package_is_rpm, pending_is_deb, pending_is_rpm, installed, asked_tools;
+    gboolean package_is_deb, package_is_rpm, package_is_arch, package_is_tarball, pending_is_deb, pending_is_rpm, pending_is_arch, pending_is_tarball, installed, asked_tools;
     guint generation;
     GSubprocess *installer;
 } App;
 
-typedef struct { char *path; gboolean is_deb, is_rpm; guint generation; } LoadJob;
+typedef struct { char *path; gboolean is_deb, is_rpm, is_arch, is_tarball; guint generation; } LoadJob;
 
 typedef struct {
     char *name, *version, *publisher, *description, *icon_path, *tmpdir;
@@ -30,6 +30,8 @@ typedef struct {
 static void activate(GtkApplication *application, gpointer user_data);
 static void load_package(App *app, const char *path);
 static void start_inspection(App *app);
+static void on_install(GtkButton *button, gpointer data);
+static void debtap_update_done(GObject *source, GAsyncResult *result, gpointer data);
 
 /* ---------- small helpers ---------- */
 
@@ -273,7 +275,7 @@ static void pkg_info_free(PkgInfo *i) {
     g_free(i);
 }
 
-static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
+static PkgInfo *inspect_package(const char *path, gboolean is_deb, gboolean is_rpm, gboolean is_arch) {
     PkgInfo *info = g_new0(PkgInfo, 1);
     char *maintainer = NULL, *homepage = NULL, *desktop_name = NULL, *icon_name = NULL;
 
@@ -298,7 +300,7 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
             if (nl) *nl = '\0';
         }
         info->publisher = clean_person(maintainer);
-    } else {
+    } else if (is_rpm) {
         char *args[] = { "rpm", "-qp", "--qf",
             "%{NAME}\n%{VERSION}-%{RELEASE}\n%{VENDOR}\n%{SUMMARY}\n%{URL}", (char *)path, NULL };
         char *meta = run_capture(args);
@@ -319,7 +321,7 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
 
     info->tmpdir = g_dir_make_tmp("arcade-installer-XXXXXX", NULL);
     if (info->tmpdir) {
-        run_script(is_deb ? DEB_ASSETS : RPM_ASSETS, path, info->tmpdir);
+        if (!is_arch) run_script(is_deb ? DEB_ASSETS : RPM_ASSETS, path, info->tmpdir);
         GPtrArray *files = g_ptr_array_new_with_free_func(g_free);
         collect_files(info->tmpdir, files);
         read_desktop(files, &desktop_name, &icon_name);
@@ -327,6 +329,7 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
         g_ptr_array_free(files, TRUE);
     }
 
+    if (is_arch && !info->name) info->name = fallback_name(path);
     if (desktop_name) {
         g_free(info->name);
         info->name = desktop_name;
@@ -347,7 +350,7 @@ static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
 static void inspect_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
     (void)source; (void)cancellable;
     LoadJob *job = task_data;
-    g_task_return_pointer(task, inspect_package(job->path, job->is_deb), (GDestroyNotify)pkg_info_free);
+    g_task_return_pointer(task, inspect_package(job->path, job->is_deb, job->is_rpm, job->is_arch), (GDestroyNotify)pkg_info_free);
 }
 
 static void load_job_free(LoadJob *job) { g_free(job->path); g_free(job); }
@@ -380,7 +383,8 @@ static void set_status(App *app, const char *text, gboolean busy, gboolean error
 static const char *find_manager(gboolean is_deb, gboolean is_rpm) {
     if (!has_program("pkexec")) return NULL;
     if (is_deb) return has_program("apt-get") ? "apt-get"
-        : (has_program("pacman") && has_program("ar") && has_program("tar") && has_program("zstd") ? "pacman" : NULL);
+        : (has_program("pacman") ? "pacman" : NULL);
+    if (is_rpm && has_program("pacman")) return "pacman";
     if (!is_rpm) return has_program("pacman") ? "pacman" : NULL;
     if (has_program("dnf")) return "dnf";
     if (has_program("zypper")) return "zypper";
@@ -432,7 +436,7 @@ static void show_package(App *app, const PkgInfo *info) {
         set_status(app, app->package_is_deb
             ? "This system can't install Debian packages."
             : app->package_is_rpm ? "This system can't install RPM packages."
-            : "This system can't convert Debian packages for pacman. Install ar, tar and zstd.", FALSE, FALSE);
+            : "This system can't convert Debian packages for pacman.", FALSE, FALSE);
     }
     show_page(app, "package");
 }
@@ -455,6 +459,8 @@ static void inspect_done(GObject *source, GAsyncResult *result, gpointer data) {
     app->package_path = path;
     app->package_is_deb = is_deb;
     app->package_is_rpm = job->is_rpm;
+    app->package_is_arch = job->is_arch;
+    app->package_is_tarball = job->is_tarball;
 
     char *old_dir = app->icon_dir;
     if (info->icon_path) { app->icon_dir = info->tmpdir; info->tmpdir = NULL; }
@@ -474,6 +480,8 @@ static void start_inspection(App *app) {
     job->path = g_strdup(app->pending_path);
     job->is_deb = app->pending_is_deb;
     job->is_rpm = app->pending_is_rpm;
+    job->is_arch = app->pending_is_arch;
+    job->is_tarball = app->pending_is_tarball;
     job->generation = app->generation;
 
     GTask *task = g_task_new(NULL, NULL, inspect_done, app);
@@ -506,7 +514,10 @@ static void install_tools(App *app) {
     g_ptr_array_add(a, (gpointer)mgr);
     if (pacman) { g_ptr_array_add(a, "-S"); g_ptr_array_add(a, "--noconfirm"); }
     else { g_ptr_array_add(a, "install"); g_ptr_array_add(a, "-y"); }
-    if (app->pending_is_deb) g_ptr_array_add(a, "dpkg");
+    if (pacman && app->pending_is_deb) {
+        const char *tools[] = { "binutils", "tar", "zstd", "xz", "gzip", "bzip2", "lz4", NULL };
+        for (guint i = 0; tools[i]; i++) g_ptr_array_add(a, (gpointer)tools[i]);
+    } else if (app->pending_is_deb) g_ptr_array_add(a, "dpkg");
     else { g_ptr_array_add(a, pacman ? "rpm-tools" : "rpm"); g_ptr_array_add(a, "cpio"); }
     g_ptr_array_add(a, NULL);
     char **argv = (char **)g_ptr_array_free(a, FALSE);
@@ -550,17 +561,22 @@ static void load_package(App *app, const char *path) {
     char *lower = g_ascii_strdown(path, -1);
     gboolean deb = g_str_has_suffix(lower, ".deb");
     gboolean rpm = g_str_has_suffix(lower, ".rpm");
+    gboolean arch = g_str_has_suffix(lower, ".pkg.tar.xz") || g_str_has_suffix(lower, ".pkg.tar.zst");
+    gboolean tarball = !arch && (g_str_has_suffix(lower, ".tar") || g_str_has_suffix(lower, ".tar.gz") ||
+        g_str_has_suffix(lower, ".tgz") || g_str_has_suffix(lower, ".tar.xz") || g_str_has_suffix(lower, ".tar.zst"));
     g_free(lower);
-    if (!deb && !rpm) {
-        toast(app, "Choose a .deb or .rpm package.");
+    if (!deb && !rpm && !arch && !tarball) {
+        toast(app, "Choose a .deb, .rpm or .tar.xz package.");
         return;
     }
     g_free(app->pending_path);
     app->pending_path = g_strdup(path);
     app->pending_is_deb = deb;
     app->pending_is_rpm = rpm;
+    app->pending_is_arch = arch;
+    app->pending_is_tarball = tarball;
 
-    gboolean missing = deb ? !(has_program("dpkg-deb") || has_program("ar")) : !has_program("rpm");
+    gboolean missing = (arch || tarball) ? !has_program("pacman") : deb ? !(has_program("dpkg-deb") || has_program("ar")) : !has_program("rpm");
     if (missing && !app->asked_tools) {
         app->asked_tools = TRUE;
         ask_to_install_tools(app);
@@ -604,7 +620,7 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     } else if (exit_code == 127) {
         set_status(app, "Authentication failed. Please try again.", FALSE, TRUE);
     } else {
-        char *detail = last_line(err_text);
+        char *detail = last_line(err_text && *err_text ? err_text : out);
         set_status(app, detail ? detail : (error ? error->message : "The package could not be installed."),
                    FALSE, TRUE);
         g_free(detail);
@@ -613,6 +629,79 @@ static void install_finished(GObject *source, GAsyncResult *result, gpointer dat
     g_free(out);
     g_free(err_text);
     g_clear_object(&app->installer);
+}
+
+static void debtap_install_done(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    char *out = NULL, *err = NULL;
+    gboolean communicated = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &out, &err, &error);
+    gboolean ok = communicated && g_subprocess_get_successful(G_SUBPROCESS(source));
+    g_clear_object(&app->installer);
+    if (!ok) {
+        char *detail = last_line(err && *err ? err : out);
+        set_status(app, detail ? detail : error ? error->message : "Could not install debtap with the AUR helper.", FALSE, TRUE);
+        g_free(detail); g_free(out); g_free(err);
+        g_clear_error(&error);
+        return;
+    }
+    g_free(out); g_free(err);
+    /* debtap's package database must be initialized before conversion. */
+    char *argv[] = { "pkexec", "debtap", "-u", NULL };
+    app->installer = g_subprocess_newv((const char * const *)argv,
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
+    if (!app->installer) {
+        set_status(app, error->message, FALSE, TRUE);
+        g_clear_error(&error);
+        return;
+    }
+    g_subprocess_wait_async(app->installer, NULL, debtap_update_done, app);
+}
+
+static void debtap_update_done(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error) &&
+                  g_subprocess_get_successful(G_SUBPROCESS(source));
+    g_clear_object(&app->installer);
+    if (!ok) {
+        set_status(app, error ? error->message : "Could not initialize debtap.", FALSE, TRUE);
+        g_clear_error(&error);
+        return;
+    }
+    on_install(NULL, app);
+}
+
+static void rpmextract_ready(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error) &&
+                  g_subprocess_get_successful(G_SUBPROCESS(source));
+    g_clear_object(&app->installer);
+    if (!ok) {
+        set_status(app, error ? error->message : "Could not install rpmextract.", FALSE, TRUE);
+        g_clear_error(&error);
+        return;
+    }
+    on_install(NULL, app);
+}
+
+static void debtap_dialog_response(AdwAlertDialog *dialog, const char *response, gpointer data) {
+    (void)dialog;
+    App *app = data;
+    if (!g_str_equal(response, "install")) return;
+    const char *script = "set -e; pkexec pacman -S --needed --noconfirm git base-devel; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; git clone https://aur.archlinux.org/debtap.git \"$d/debtap\"; cd \"$d/debtap\"; makepkg --nodeps --noconfirm; p=$(find . -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\"; pkexec pacman -U --noconfirm \"$p\"";
+    char *argv[] = { "bash", "-c", (char *)script, NULL };
+    GError *error = NULL;
+    app->installer = g_subprocess_newv((const char * const *)argv,
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+    if (!app->installer) {
+        set_status(app, error->message, FALSE, TRUE);
+        g_clear_error(&error);
+        return;
+    }
+    set_status(app, "Installing debtap…", TRUE, FALSE);
+    g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, debtap_install_done, app);
 }
 
 static void on_install(GtkButton *button, gpointer data) {
@@ -624,11 +713,46 @@ static void on_install(GtkButton *button, gpointer data) {
     const char *mgr = find_manager(app->package_is_deb, app->package_is_rpm);
     if (!mgr) return;
 
+    if (g_str_equal(mgr, "pacman") && app->package_is_rpm && !has_program("rpmextract.sh")) {
+        char *argv[] = { "pkexec", "pacman", "-S", "--needed", "--noconfirm", "rpmextract", NULL };
+        GError *error = NULL;
+        app->installer = g_subprocess_newv((const char * const *)argv,
+            G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
+        if (!app->installer) {
+            set_status(app, error->message, FALSE, TRUE);
+            g_clear_error(&error);
+            return;
+        }
+        set_status(app, "Installing RPM conversion tools…", TRUE, FALSE);
+        g_subprocess_wait_async(app->installer, NULL, rpmextract_ready, app);
+        return;
+    }
+
+    if (g_str_equal(mgr, "pacman") && app->package_is_deb && !has_program("debtap")) {
+        AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Install conversion tool?",
+            "Arcade Installer will build debtap and use the system password popup to install it. Continue?"));
+        adw_alert_dialog_add_response(dialog, "cancel", "Cancel");
+        adw_alert_dialog_add_response(dialog, "install", "Install debtap");
+        adw_alert_dialog_set_response_appearance(dialog, "install", ADW_RESPONSE_SUGGESTED);
+        g_signal_connect(dialog, "response", G_CALLBACK(debtap_dialog_response), app);
+        adw_dialog_present(ADW_DIALOG(dialog), app->window);
+        return;
+    }
+
     GPtrArray *a = g_ptr_array_new();
     g_ptr_array_add(a, "pkexec");
-    if (g_str_equal(mgr, "pacman")) {
-        const char *script = "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cd \"$d\"; extract(){ for m in \"$2\"; do ar p \"$1\" \"$m\" 2>/dev/null | tar -xf - -C . 2>/dev/null && return 0; done; return 1; }; extract \"$1\" 'data.tar.zst data.tar.xz data.tar.gz data.tar.bz2 data.tar.lz4 data.tar' || { echo 'Could not extract Debian data archive' >&2; exit 1; }; mkdir control; cd control; extract \"$1\" 'control.tar.zst control.tar.xz control.tar.gz control.tar.bz2 control.tar.lz4 control.tar' || exit 1; n=$(sed -n 's/^Package: //p' control | head -1); v=$(sed -n 's/^Version: //p' control | head -1); cd ..; test -n \"$n\" -a -n \"$v\"; printf 'pkgname = %s\\npkgver = %s\\npkgdesc = converted Debian package\\narch = any\\nsize = 1\\n' \"$n\" \"$v\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\"";
-        g_ptr_array_add(a, "sh");
+    if (app->package_is_arch) {
+        g_ptr_array_add(a, "pacman");
+        g_ptr_array_add(a, "-U");
+        g_ptr_array_add(a, "--noconfirm");
+        g_ptr_array_add(a, app->package_path);
+    } else if (g_str_equal(mgr, "pacman")) {
+        const char *script = app->package_is_tarball
+            ? "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; case \"$1\" in *.tar.gz|*.tgz) tar -xzf \"$1\" -C \"$d/root\";; *.tar.xz) tar -xJf \"$1\" -C \"$d/root\";; *.tar.zst) tar --zstd -xf \"$1\" -C \"$d/root\";; *.tar) tar -xf \"$1\" -C \"$d/root\";; esac; cd \"$d/root\"; n=$(basename \"$1\" | sed -E 's/\\.(tar\\.(gz|xz|zst)|tgz)$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted archive\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+            : app->package_is_rpm
+            ? "set -e; command -v rpmextract.sh >/dev/null || { echo 'rpmextract.sh is missing; install the rpmextract package.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; mkdir \"$d/root\"; rpmextract.sh -C \"$d/root\" \"$1\"; n=$(basename \"$1\" .rpm | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9@._+-]/-/g'); cd \"$d/root\"; printf 'pkgname = %s\\npkgbase = %s\\npkgver = 1-1\\npkgdesc = converted RPM package\\nbuilddate = 1\\npackager = Arcade Installer\\nsize = 1\\narch = any\\n' \"$n\" \"$n\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\""
+            : "set -e; command -v debtap >/dev/null || { echo 'debtap is missing; install and initialize debtap, then retry.' >&2; exit 1; }; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cd \"$d\"; debtap -q \"$1\"; p=$(find . -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit); test -n \"$p\" || { echo 'debtap did not create an Arch package.' >&2; exit 1; }; pacman -U --noconfirm \"$p\"";
+        g_ptr_array_add(a, g_str_equal(mgr, "pacman") && !app->package_is_arch && !app->package_is_tarball ? "bash" : "sh");
         g_ptr_array_add(a, "-c");
         g_ptr_array_add(a, (gpointer)script);
         g_ptr_array_add(a, "sh");
@@ -687,9 +811,16 @@ static void on_open_package(GtkButton *button, gpointer data) {
     GtkFileDialog *dialog = gtk_file_dialog_new();
     gtk_file_dialog_set_title(dialog, "Choose a Package");
     GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Linux packages (.deb, .rpm)");
+    gtk_file_filter_set_name(filter, "Linux packages (.deb, .rpm, .tar, .tar.gz, .tar.xz, .tar.zst)");
     gtk_file_filter_add_suffix(filter, "deb");
     gtk_file_filter_add_suffix(filter, "rpm");
+    gtk_file_filter_add_suffix(filter, "pkg.tar.xz");
+    gtk_file_filter_add_suffix(filter, "pkg.tar.zst");
+    gtk_file_filter_add_suffix(filter, "tar.xz");
+    gtk_file_filter_add_suffix(filter, "tar.gz");
+    gtk_file_filter_add_suffix(filter, "tgz");
+    gtk_file_filter_add_suffix(filter, "tar.zst");
+    gtk_file_filter_add_suffix(filter, "tar");
     GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
     g_list_store_append(filters, filter);
     gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
