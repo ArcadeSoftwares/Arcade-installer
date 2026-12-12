@@ -1,279 +1,675 @@
 #include <gtk/gtk.h>
 #include <adwaita.h>
-#include <sys/utsname.h>
-#include <sys/wait.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+#define APP_KEY "arcade-installer-app"
+#define APP_VERSION "1.0.0"
 
 typedef struct {
-    GtkWidget *window;
-    GtkWidget *name;
-    GtkWidget *publisher;
-    GtkWidget *version;
-    GtkWidget *description;
-    GtkWidget *architecture;
-    GtkWidget *progress;
-    GtkWidget *status;
-    GtkWidget *install;
-    char *package_path;
-    gboolean package_is_deb;
+    GtkWidget *window, *toasts, *stack;
+    GtkWidget *icon, *icon_fallback;
+    GtkWidget *name, *publisher, *meta, *description;
+    GtkWidget *loading_spinner, *loading_label;
+    GtkWidget *status_box, *status_spinner, *status;
+    GtkWidget *cancel, *install;
+    char *package_path, *pending_path, *icon_dir;
+    gboolean package_is_deb, package_is_rpm, pending_is_deb, pending_is_rpm, installed, asked_tools;
+    guint generation;
     GSubprocess *installer;
 } App;
 
-static void on_cancel(GtkButton *button, gpointer data) {
-    (void)button;
-    gtk_window_close(GTK_WINDOW(((App *)data)->window));
+typedef struct { char *path; gboolean is_deb, is_rpm; guint generation; } LoadJob;
+
+typedef struct {
+    char *name, *version, *publisher, *description, *icon_path, *tmpdir;
+    goffset size;
+} PkgInfo;
+
+static void activate(GtkApplication *application, gpointer user_data);
+static void load_package(App *app, const char *path);
+static void start_inspection(App *app);
+
+/* ---------- small helpers ---------- */
+
+static gboolean has_program(const char *name) {
+    char *p = g_find_program_in_path(name);
+    gboolean found = p != NULL;
+    g_free(p);
+    return found;
 }
 
-static void installation_done(GObject *source, GAsyncResult *result, gpointer data) {
-    App *app = data;
-    char *stdout_text = NULL, *stderr_text = NULL;
-    GError *error = NULL;
-    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                                        &stdout_text, &stderr_text, &error);
-    gtk_widget_set_visible(app->progress, FALSE);
-    gtk_widget_set_sensitive(app->install, TRUE);
-    if (ok && g_subprocess_get_successful(G_SUBPROCESS(source))) {
-        gtk_label_set_text(GTK_LABEL(app->status), "Installation completed successfully.");
-    } else if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-        gtk_label_set_text(GTK_LABEL(app->status), "Installation cancelled.");
-    } else {
-        const char *detail = stderr_text && *stderr_text ? stderr_text :
-            (error ? error->message : "The package manager reported an error.");
-        gtk_label_set_text(GTK_LABEL(app->status), detail);
+static char *nonempty(char *s) {
+    if (s && !*s) { g_free(s); return NULL; }
+    return s;
+}
+
+static void remove_tree(const char *path) {
+    GDir *dir = g_dir_open(path, 0, NULL);
+    if (dir) {
+        const char *entry;
+        while ((entry = g_dir_read_name(dir))) {
+            char *child = g_build_filename(path, entry, NULL);
+            if (g_file_test(child, G_FILE_TEST_IS_DIR) && !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
+                remove_tree(child);
+            else
+                g_remove(child);
+            g_free(child);
+        }
+        g_dir_close(dir);
     }
-    g_clear_error(&error); g_free(stdout_text); g_free(stderr_text);
-    g_clear_object(&app->installer);
+    g_rmdir(path);
 }
 
-static void start_install(App *app) {
-    const char *manager = NULL;
-    if (app->package_is_deb) {
-        if (g_find_program_in_path("apt-get")) manager = "apt-get";
-    } else if (g_find_program_in_path("dnf")) manager = "dnf";
-    else if (g_find_program_in_path("zypper")) manager = "zypper";
-    else if (g_find_program_in_path("yum")) manager = "yum";
-
-    if (!manager || !g_find_program_in_path("pkexec")) {
-        gtk_label_set_text(GTK_LABEL(app->status),
-            "A native package manager and pkexec are required. Install this package type on its matching Linux distribution.");
-        gtk_widget_set_visible(app->status, TRUE);
-        return;
+static void collect_files(const char *dir, GPtrArray *out) {
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return;
+    const char *entry;
+    while ((entry = g_dir_read_name(d))) {
+        char *p = g_build_filename(dir, entry, NULL);
+        if (g_file_test(p, G_FILE_TEST_IS_SYMLINK)) g_free(p);
+        else if (g_file_test(p, G_FILE_TEST_IS_DIR)) { collect_files(p, out); g_free(p); }
+        else g_ptr_array_add(out, p);
     }
-
-    char *args_deb[] = { "pkexec", (char *)manager, "install", "-y", app->package_path, NULL };
-    char *args_dnf[] = { "pkexec", (char *)manager, "install", "-y", app->package_path, NULL };
-    char *args_zypper[] = { "pkexec", (char *)manager, "install", "-y", app->package_path, NULL };
-    char **argv = g_str_equal(manager, "apt-get") ? args_deb :
-                  g_str_equal(manager, "zypper") ? args_zypper : args_dnf;
-    GError *error = NULL;
-    app->installer = g_subprocess_newv((const char * const *)argv,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-    if (!app->installer) {
-        gtk_label_set_text(GTK_LABEL(app->status), error->message);
-        gtk_widget_set_visible(app->status, TRUE);
-        g_clear_error(&error);
-        return;
-    }
-    gtk_widget_set_sensitive(app->install, FALSE);
-    gtk_widget_set_visible(app->progress, TRUE);
-    gtk_widget_set_visible(app->status, TRUE);
-    gtk_label_set_text(GTK_LABEL(app->status), "Authenticating and installing package dependencies…");
-    g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, installation_done, app);
+    g_dir_close(d);
 }
 
-static void install_confirmation(AdwAlertDialog *dialog, const char *response, gpointer data) {
-    App *app = data;
-    if (g_str_equal(response, "install")) start_install(app);
-    adw_dialog_close(ADW_DIALOG(dialog));
-}
-
-static void on_install(GtkButton *button, gpointer data) {
-    (void)button;
-    App *app = data;
-    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Install this package?",
-        "Your system package manager will install this package and resolve its dependencies. You may be asked to authenticate."));
-    adw_alert_dialog_add_response(dialog, "cancel", "Cancel");
-    adw_alert_dialog_add_response(dialog, "install", "Install");
-    adw_alert_dialog_set_response_appearance(dialog, "install", ADW_RESPONSE_SUGGESTED);
-    adw_alert_dialog_set_default_response(dialog, "install");
-    adw_alert_dialog_set_close_response(dialog, "cancel");
-    g_signal_connect(dialog, "response", G_CALLBACK(install_confirmation), app);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(app->window));
-}
-
-static char *run_query(char **argv) {
+static char *run_capture(char **argv) {
     char *out = NULL;
     int status = 0;
-    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
-                      &out, NULL, &status, NULL) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &out, NULL, &status, NULL) ||
+        !g_spawn_check_wait_status(status, NULL)) {
         g_free(out);
         return NULL;
     }
+    if (!out) return NULL;
     char *valid = g_utf8_make_valid(out, -1);
     g_free(out);
     g_strstrip(valid);
     return valid;
 }
 
-static char *query_deb_field(const char *path, const char *field) {
-    char *args[] = { "dpkg-deb", "-f", (char *)path, (char *)field, NULL };
-    return run_query(args);
+static void run_script(const char *script, const char *a, const char *b) {
+    char *argv[] = { "sh", "-c", (char *)script, "sh", (char *)a, (char *)b, NULL };
+    g_spawn_sync(NULL, argv, NULL,
+                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                 NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-static char *readable_package_name(const char *path) {
+static char *pretty_name(const char *raw) {
+    char *s = g_strdup(raw);
+    gboolean start = TRUE;
+    for (char *p = s; *p; p++) {
+        if (*p == '-' || *p == '_') { *p = ' '; start = TRUE; }
+        else if (*p == ' ') start = TRUE;
+        else { if (start) *p = g_ascii_toupper(*p); start = FALSE; }
+    }
+    return s;
+}
+
+static char *fallback_name(const char *path) {
     char *base = g_path_get_basename(path);
     char *dot = strrchr(base, '.');
     if (dot) *dot = '\0';
-    char *cut = strrchr(base, '_');
+    char *cut = strchr(base, '_');
     if (cut) *cut = '\0';
-    for (char *p = base; *p; p++) if (*p == '_' || *p == '-') *p = ' ';
-    char *valid = g_utf8_make_valid(base, -1);
+    char *pretty = pretty_name(base);
     g_free(base);
-    if (*valid) {
-        const char *rest = g_utf8_next_char(valid);
-        char *upper_first = g_utf8_strup(valid, rest - valid);
-        char *upper = g_strconcat(upper_first, rest, NULL);
-        g_free(upper_first);
-        g_free(valid);
-        return upper;
-    }
-    return valid;
+    return pretty;
 }
 
-static void load_package(App *app, const char *path);
+static char *clean_person(const char *s) {
+    if (!s) return NULL;
+    char *c = g_strdup(s);
+    char *lt = strchr(c, '<');
+    if (lt) *lt = '\0';
+    g_strstrip(c);
+    return nonempty(c);
+}
 
-static void inspector_tools_done(GObject *source, GAsyncResult *result, gpointer data) {
+static char *url_host(const char *url) {
+    char *u = g_strstrip(g_strdup(url));
+    GUri *uri = g_uri_parse(u, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    char *host = NULL;
+    if (uri) {
+        const char *h = g_uri_get_host(uri);
+        if (h && *h) host = g_strdup(g_str_has_prefix(h, "www.") ? h + 4 : h);
+        g_uri_unref(uri);
+    }
+    g_free(u);
+    return host;
+}
+
+/* ---------- package inspection (runs in a worker thread) ---------- */
+
+static char *control_field(const char *control, const char *field) {
+    size_t len = strlen(field);
+    char **lines = g_strsplit(control, "\n", -1);
+    char *value = NULL;
+    for (int i = 0; lines[i]; i++) {
+        if (g_ascii_strncasecmp(lines[i], field, len) == 0 && lines[i][len] == ':') {
+            value = g_strdup(g_strstrip(lines[i] + len + 1));
+            break;
+        }
+    }
+    g_strfreev(lines);
+    return nonempty(value);
+}
+
+static char *deb_control(const char *path) {
+    char *direct[] = { "dpkg-deb", "-f", (char *)path, NULL };
+    char *out = run_capture(direct);
+    if (out && *out) return out;
+    g_free(out);
+
+    /* Fallback that needs only ar and tar, for systems without dpkg. */
+    const char *script =
+        "for m in control.tar.zst control.tar.xz control.tar.gz control.tar; do\n"
+        "  ar p \"$1\" $m 2>/dev/null | tar -xO --wildcards '*control' 2>/dev/null && exit 0\n"
+        "done\n"
+        "exit 1\n";
+    char *fallback[] = { "sh", "-c", (char *)script, "sh", (char *)path, NULL };
+    return run_capture(fallback);
+}
+
+static const char *DEB_ASSETS =
+    "tx() { tar -x -C \"$2\" --no-same-owner --no-same-permissions --wildcards "
+    "'*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null; }\n"
+    "if command -v dpkg-deb >/dev/null 2>&1; then dpkg-deb --fsys-tarfile \"$1\" 2>/dev/null | tx \"$@\"; fi\n"
+    "if [ -z \"$(ls -A \"$2\" 2>/dev/null)\" ]; then\n"
+    "  for m in data.tar.zst data.tar.xz data.tar.gz data.tar; do\n"
+    "    ar p \"$1\" $m 2>/dev/null | tx \"$@\" && break\n"
+    "  done\n"
+    "fi\n"
+    "chmod -R u+rwX \"$2\" 2>/dev/null\n"
+    "exit 0\n";
+
+static const char *RPM_ASSETS =
+    "cd \"$2\" || exit 0\n"
+    "rpm2cpio \"$1\" 2>/dev/null | cpio -idm --quiet --no-absolute-filenames "
+    "'*usr/share/icons/*' '*usr/share/pixmaps/*' '*usr/share/applications/*.desktop' 2>/dev/null\n"
+    "chmod -R u+rwX \"$2\" 2>/dev/null\n"
+    "exit 0\n";
+
+static void read_desktop(GPtrArray *files, char **name, char **icon) {
+    for (guint i = 0; i < files->len; i++) {
+        const char *p = g_ptr_array_index(files, i);
+        if (!g_str_has_suffix(p, ".desktop")) continue;
+        GKeyFile *kf = g_key_file_new();
+        if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
+            char *n = g_key_file_get_string(kf, "Desktop Entry", "Name", NULL);
+            if (n && *n) {
+                *name = n;
+                *icon = g_key_file_get_string(kf, "Desktop Entry", "Icon", NULL);
+                g_key_file_free(kf);
+                return;
+            }
+            g_free(n);
+        }
+        g_key_file_free(kf);
+    }
+}
+
+static int icon_size_from_path(const char *p) {
+    if (strstr(p, "/scalable/")) return 256;
+    const char *s = p;
+    while ((s = strchr(s, '/'))) {
+        s++;
+        int w = 0, h = 0;
+        if (sscanf(s, "%dx%d/", &w, &h) == 2 && w > 0 && w == h) return w > 512 ? 256 : w;
+    }
+    return 64;
+}
+
+static char *pick_icon(GPtrArray *files, const char *wanted_raw) {
+    char *wanted = NULL;
+    if (wanted_raw && *wanted_raw) {
+        wanted = g_path_get_basename(wanted_raw);
+        char *dot = strrchr(wanted, '.');
+        if (dot && (!g_ascii_strcasecmp(dot, ".png") || !g_ascii_strcasecmp(dot, ".svg") ||
+                    !g_ascii_strcasecmp(dot, ".xpm"))) *dot = '\0';
+    }
+    const char *best = NULL;
+    long best_score = -1;
+    for (guint i = 0; i < files->len; i++) {
+        const char *p = g_ptr_array_index(files, i);
+        const char *ext = strrchr(p, '.');
+        if (!ext) continue;
+        gboolean png = !g_ascii_strcasecmp(ext, ".png");
+        gboolean svg = !g_ascii_strcasecmp(ext, ".svg");
+        if (!png && !svg) continue;
+        if (!strstr(p, "/icons/") && !strstr(p, "/pixmaps/")) continue;
+
+        char *base = g_path_get_basename(p);
+        char *bdot = strrchr(base, '.');
+        if (bdot) *bdot = '\0';
+        gboolean match = wanted && g_str_equal(base, wanted);
+        g_free(base);
+        if (!match && !strstr(p, "/apps/") && !strstr(p, "/pixmaps/")) continue;
+
+        long score = (match ? 1000000 : 0) + (png ? 100000 : 0) + icon_size_from_path(p);
+        if (score > best_score) { best_score = score; best = p; }
+    }
+    char *result = best && gdk_pixbuf_get_file_info(best, NULL, NULL) ? g_strdup(best) : NULL;
+    g_free(wanted);
+    return result;
+}
+
+static char *rpm_line(char **lines, guint n, guint i) {
+    if (i >= n) return NULL;
+    char *s = g_strdup(lines[i]);
+    g_strstrip(s);
+    if (!*s || g_str_equal(s, "(none)")) { g_free(s); return NULL; }
+    return s;
+}
+
+static void pkg_info_free(PkgInfo *i) {
+    if (!i) return;
+    g_free(i->name); g_free(i->version); g_free(i->publisher);
+    g_free(i->description); g_free(i->icon_path);
+    if (i->tmpdir) { remove_tree(i->tmpdir); g_free(i->tmpdir); }
+    g_free(i);
+}
+
+static PkgInfo *inspect_package(const char *path, gboolean is_deb) {
+    PkgInfo *info = g_new0(PkgInfo, 1);
+    char *maintainer = NULL, *homepage = NULL, *desktop_name = NULL, *icon_name = NULL;
+
+    GFile *file = g_file_new_for_path(path);
+    GFileInfo *fi = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_SIZE,
+                                      G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    if (fi) { info->size = g_file_info_get_size(fi); g_object_unref(fi); }
+    g_object_unref(file);
+
+    if (is_deb) {
+        char *control = deb_control(path);
+        if (control) {
+            info->name = control_field(control, "Package");
+            info->version = control_field(control, "Version");
+            info->description = control_field(control, "Description");
+            maintainer = control_field(control, "Maintainer");
+            homepage = control_field(control, "Homepage");
+            g_free(control);
+        }
+        if (info->description) {
+            char *nl = strchr(info->description, '\n');
+            if (nl) *nl = '\0';
+        }
+        info->publisher = clean_person(maintainer);
+    } else {
+        char *args[] = { "rpm", "-qp", "--qf",
+            "%{NAME}\n%{VERSION}-%{RELEASE}\n%{VENDOR}\n%{SUMMARY}\n%{URL}", (char *)path, NULL };
+        char *meta = run_capture(args);
+        if (meta) {
+            char **l = g_strsplit(meta, "\n", 5);
+            guint n = g_strv_length(l);
+            info->name = rpm_line(l, n, 0);
+            info->version = rpm_line(l, n, 1);
+            char *vendor = rpm_line(l, n, 2);
+            info->publisher = clean_person(vendor);
+            g_free(vendor);
+            info->description = rpm_line(l, n, 3);
+            homepage = rpm_line(l, n, 4);
+            g_strfreev(l);
+            g_free(meta);
+        }
+    }
+
+    info->tmpdir = g_dir_make_tmp("arcade-installer-XXXXXX", NULL);
+    if (info->tmpdir) {
+        run_script(is_deb ? DEB_ASSETS : RPM_ASSETS, path, info->tmpdir);
+        GPtrArray *files = g_ptr_array_new_with_free_func(g_free);
+        collect_files(info->tmpdir, files);
+        read_desktop(files, &desktop_name, &icon_name);
+        info->icon_path = pick_icon(files, icon_name);
+        g_ptr_array_free(files, TRUE);
+    }
+
+    if (desktop_name) {
+        g_free(info->name);
+        info->name = desktop_name;
+        desktop_name = NULL;
+    } else if (info->name) {
+        char *pretty = pretty_name(info->name);
+        g_free(info->name);
+        info->name = pretty;
+    } else {
+        info->name = fallback_name(path);
+    }
+    if (!info->publisher && homepage) info->publisher = url_host(homepage);
+
+    g_free(maintainer); g_free(homepage); g_free(desktop_name); g_free(icon_name);
+    return info;
+}
+
+static void inspect_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
+    (void)source; (void)cancellable;
+    LoadJob *job = task_data;
+    g_task_return_pointer(task, inspect_package(job->path, job->is_deb), (GDestroyNotify)pkg_info_free);
+}
+
+static void load_job_free(LoadJob *job) { g_free(job->path); g_free(job); }
+
+/* ---------- UI state ---------- */
+
+static void show_page(App *app, const char *name) {
+    gtk_stack_set_visible_child_name(GTK_STACK(app->stack), name);
+    gtk_spinner_set_spinning(GTK_SPINNER(app->loading_spinner), g_str_equal(name, "loading"));
+}
+
+static void toast(App *app, const char *message) {
+    adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(app->toasts), adw_toast_new(message));
+}
+
+static void set_status(App *app, const char *text, gboolean busy, gboolean error) {
+    gtk_widget_set_visible(app->status_box, text != NULL);
+    gtk_widget_set_visible(app->status_spinner, busy);
+    if (GTK_IS_PROGRESS_BAR(app->status_spinner)) {
+        if (busy) gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app->status_spinner));
+        else gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->status_spinner), 0.0);
+    } else {
+        gtk_spinner_set_spinning(GTK_SPINNER(app->status_spinner), busy);
+    }
+    if (error) gtk_widget_add_css_class(app->status, "error");
+    else gtk_widget_remove_css_class(app->status, "error");
+    if (text) gtk_label_set_text(GTK_LABEL(app->status), text);
+}
+
+static const char *find_manager(gboolean is_deb, gboolean is_rpm) {
+    if (!has_program("pkexec")) return NULL;
+    if (is_deb) return has_program("apt-get") ? "apt-get"
+        : (has_program("pacman") && has_program("ar") && has_program("tar") && has_program("zstd") ? "pacman" : NULL);
+    if (!is_rpm) return has_program("pacman") ? "pacman" : NULL;
+    if (has_program("dnf")) return "dnf";
+    if (has_program("zypper")) return "zypper";
+    if (has_program("yum")) return "yum";
+    return NULL;
+}
+
+static void show_package(App *app, const PkgInfo *info) {
+    gtk_label_set_text(GTK_LABEL(app->name), info->name);
+    gtk_label_set_text(GTK_LABEL(app->publisher),
+                       info->publisher ? info->publisher : "Publisher unavailable");
+    gtk_label_set_text(GTK_LABEL(app->description), info->description ? info->description : "");
+    gtk_widget_set_visible(app->description, info->description != NULL);
+
+    GString *meta = g_string_new(NULL);
+    if (info->version) g_string_append_printf(meta, "Version %s", info->version);
+    if (info->size > 0) {
+        char *size = g_format_size(info->size);
+        if (meta->len) g_string_append(meta, " · ");
+        g_string_append(meta, size);
+        g_free(size);
+    }
+    gtk_label_set_text(GTK_LABEL(app->meta), meta->str);
+    gtk_widget_set_visible(app->meta, meta->len > 0);
+    g_string_free(meta, TRUE);
+
+    gboolean have_icon = FALSE;
+    if (info->icon_path) {
+        GFile *f = g_file_new_for_path(info->icon_path);
+        GIcon *gicon = g_file_icon_new(f);
+        gtk_image_set_from_gicon(GTK_IMAGE(app->icon), gicon);
+        gtk_image_set_pixel_size(GTK_IMAGE(app->icon), 96);
+        g_object_unref(gicon);
+        g_object_unref(f);
+        have_icon = TRUE;
+    }
+    gtk_widget_set_visible(app->icon, have_icon);
+    gtk_widget_set_visible(app->icon_fallback, !have_icon);
+
+    app->installed = FALSE;
+    gtk_button_set_label(GTK_BUTTON(app->install), "Install");
+    gtk_widget_set_visible(app->cancel, TRUE);
+    gtk_widget_set_sensitive(app->cancel, TRUE);
+    gtk_widget_set_sensitive(app->install, TRUE);
+    set_status(app, NULL, FALSE, FALSE);
+
+    if (!find_manager(app->package_is_deb, app->package_is_rpm)) {
+        gtk_widget_set_sensitive(app->install, FALSE);
+        set_status(app, app->package_is_deb
+            ? "This system can't install Debian packages."
+            : app->package_is_rpm ? "This system can't install RPM packages."
+            : "This system can't convert Debian packages for pacman. Install ar, tar and zstd.", FALSE, FALSE);
+    }
+    show_page(app, "package");
+}
+
+static void inspect_done(GObject *source, GAsyncResult *result, gpointer data) {
+    (void)source;
     App *app = data;
-    char *out = NULL, *err_text = NULL;
-    GError *error = NULL;
-    gboolean done = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                                          &out, &err_text, &error);
-    gboolean success = done && g_subprocess_get_successful(G_SUBPROCESS(source));
-    g_clear_object(&app->installer);
-    gtk_widget_set_visible(app->progress, FALSE);
-    if (success && app->package_path) load_package(app, app->package_path);
-    else {
-        gtk_label_set_text(GTK_LABEL(app->status), err_text && *err_text ? err_text :
-            (error ? error->message : "Could not install the package inspection tools."));
-        gtk_widget_set_visible(app->status, TRUE);
-    }
-    g_free(out); g_free(err_text); g_clear_error(&error);
-}
+    LoadJob *job = g_task_get_task_data(G_TASK(result));
+    guint generation = job->generation;
+    gboolean is_deb = job->is_deb;
+    char *path = g_strdup(job->path);
+    PkgInfo *info = g_task_propagate_pointer(G_TASK(result), NULL);
 
-static void install_inspector_tools(App *app) {
-    const char *manager = g_find_program_in_path("apt-get") ? "apt-get" :
-        g_find_program_in_path("dnf") ? "dnf" :
-        g_find_program_in_path("zypper") ? "zypper" :
-        g_find_program_in_path("pacman") ? "pacman" : NULL;
-    if (!manager || !g_find_program_in_path("pkexec")) {
-        gtk_label_set_text(GTK_LABEL(app->status), "Install dpkg/rpm inspection tools using your system package manager.");
-        gtk_widget_set_visible(app->status, TRUE);
+    if (generation != app->generation || !info) {
+        pkg_info_free(info);
+        g_free(path);
         return;
     }
-    char *apt_deb[] = { "pkexec", (char *)manager, "install", "-y", "dpkg", NULL };
-    char *rpm_tools[] = { "pkexec", (char *)manager, "install", "-y", "rpm2cpio", "cpio", NULL };
-    char *pacman_deb[] = { "pkexec", "pacman", "-S", "--noconfirm", "dpkg", NULL };
-    char *pacman_rpm[] = { "pkexec", "pacman", "-S", "--noconfirm", "rpm-tools", "cpio", NULL };
-    char **argv = g_str_equal(manager, "pacman")
-        ? (app->package_is_deb ? pacman_deb : pacman_rpm)
-        : (app->package_is_deb ? apt_deb : rpm_tools);
+    g_free(app->package_path);
+    app->package_path = path;
+    app->package_is_deb = is_deb;
+    app->package_is_rpm = job->is_rpm;
+
+    char *old_dir = app->icon_dir;
+    if (info->icon_path) { app->icon_dir = info->tmpdir; info->tmpdir = NULL; }
+    else app->icon_dir = NULL;
+
+    show_package(app, info);
+    pkg_info_free(info);
+    if (old_dir) { remove_tree(old_dir); g_free(old_dir); }
+}
+
+static void start_inspection(App *app) {
+    app->generation++;
+    gtk_label_set_text(GTK_LABEL(app->loading_label), "Reading package…");
+    show_page(app, "loading");
+
+    LoadJob *job = g_new0(LoadJob, 1);
+    job->path = g_strdup(app->pending_path);
+    job->is_deb = app->pending_is_deb;
+    job->is_rpm = app->pending_is_rpm;
+    job->generation = app->generation;
+
+    GTask *task = g_task_new(NULL, NULL, inspect_done, app);
+    g_task_set_task_data(task, job, (GDestroyNotify)load_job_free);
+    g_task_run_in_thread(task, inspect_thread);
+    g_object_unref(task);
+}
+
+/* ---------- optional inspection tools ---------- */
+
+static void tools_done(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    g_clear_object(&app->installer);
+    start_inspection(app);
+}
+
+static void install_tools(App *app) {
+    const char *mgr = has_program("apt-get") ? "apt-get" : has_program("dnf") ? "dnf" :
+                      has_program("zypper") ? "zypper" : has_program("pacman") ? "pacman" : NULL;
+    if (!mgr || !has_program("pkexec")) { start_inspection(app); return; }
+
+    gboolean pacman = g_str_equal(mgr, "pacman");
+    GPtrArray *a = g_ptr_array_new();
+    g_ptr_array_add(a, "pkexec");
+    if (g_str_equal(mgr, "apt-get")) {
+        g_ptr_array_add(a, "env");
+        g_ptr_array_add(a, "DEBIAN_FRONTEND=noninteractive");
+    }
+    g_ptr_array_add(a, (gpointer)mgr);
+    if (pacman) { g_ptr_array_add(a, "-S"); g_ptr_array_add(a, "--noconfirm"); }
+    else { g_ptr_array_add(a, "install"); g_ptr_array_add(a, "-y"); }
+    if (app->pending_is_deb) g_ptr_array_add(a, "dpkg");
+    else { g_ptr_array_add(a, pacman ? "rpm-tools" : "rpm"); g_ptr_array_add(a, "cpio"); }
+    g_ptr_array_add(a, NULL);
+    char **argv = (char **)g_ptr_array_free(a, FALSE);
+
     GError *error = NULL;
     app->installer = g_subprocess_newv((const char * const *)argv,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
+    g_free(argv);
     if (!app->installer) {
-        gtk_label_set_text(GTK_LABEL(app->status), error->message);
-        gtk_widget_set_visible(app->status, TRUE);
         g_clear_error(&error);
+        start_inspection(app);
         return;
     }
-    gtk_widget_set_visible(app->progress, TRUE);
-    gtk_widget_set_visible(app->status, TRUE);
-    gtk_label_set_text(GTK_LABEL(app->status), "Requesting permission to install package tools…");
-    g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, inspector_tools_done, app);
+    gtk_label_set_text(GTK_LABEL(app->loading_label), "Installing package tools…");
+    show_page(app, "loading");
+    g_subprocess_wait_async(app->installer, NULL, tools_done, app);
 }
 
-static void inspector_tools_response(AdwAlertDialog *dialog, const char *response, gpointer data) {
-    if (g_str_equal(response, "install")) install_inspector_tools(data);
-    adw_dialog_close(ADW_DIALOG(dialog));
+static void tools_response(AdwAlertDialog *dialog, const char *response, gpointer data) {
+    (void)dialog;
+    App *app = data;
+    if (g_str_equal(response, "install")) install_tools(app);
+    else start_inspection(app);
 }
 
 static void ask_to_install_tools(App *app) {
-    const char *body = app->package_is_deb
-        ? "dpkg-deb is missing. Install the package inspection tool to read the package name, version, and icon?"
-        : "rpm2cpio or cpio is missing. Install the package inspection tools to read the package icon?";
-    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Package tools are missing", body));
-    adw_alert_dialog_add_response(dialog, "cancel", "Not now");
-    adw_alert_dialog_add_response(dialog, "install", "Install tools");
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Package tools are missing",
+        app->pending_is_deb
+            ? "Install dpkg to read this package's name, publisher and icon?"
+            : "Install rpm to read this package's name, publisher and icon?"));
+    adw_alert_dialog_add_response(dialog, "cancel", "Not Now");
+    adw_alert_dialog_add_response(dialog, "install", "Install Tools");
     adw_alert_dialog_set_response_appearance(dialog, "install", ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_default_response(dialog, "install");
     adw_alert_dialog_set_close_response(dialog, "cancel");
-    g_signal_connect(dialog, "response", G_CALLBACK(inspector_tools_response), app);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(app->window));
+    g_signal_connect(dialog, "response", G_CALLBACK(tools_response), app);
+    adw_dialog_present(ADW_DIALOG(dialog), app->window);
 }
 
 static void load_package(App *app, const char *path) {
-    gboolean is_deb = g_str_has_suffix(path, ".deb");
-    gboolean is_rpm = g_str_has_suffix(path, ".rpm");
-    if (!is_deb && !is_rpm) {
-        gtk_label_set_text(GTK_LABEL(app->status), "Choose a .deb or .rpm package.");
-        gtk_widget_set_visible(app->status, TRUE);
+    char *lower = g_ascii_strdown(path, -1);
+    gboolean deb = g_str_has_suffix(lower, ".deb");
+    gboolean rpm = g_str_has_suffix(lower, ".rpm");
+    g_free(lower);
+    if (!deb && !rpm) {
+        toast(app, "Choose a .deb or .rpm package.");
         return;
     }
+    g_free(app->pending_path);
+    app->pending_path = g_strdup(path);
+    app->pending_is_deb = deb;
+    app->pending_is_rpm = rpm;
 
-    g_free(app->package_path); app->package_path = g_strdup(path);
-    app->package_is_deb = is_deb;
-    gboolean tools_missing = is_deb ? !g_find_program_in_path("dpkg-deb") :
-        (!g_find_program_in_path("rpm") || !g_find_program_in_path("rpm2cpio") ||
-         !g_find_program_in_path("cpio"));
-    if (tools_missing) {
+    gboolean missing = deb ? !(has_program("dpkg-deb") || has_program("ar")) : !has_program("rpm");
+    if (missing && !app->asked_tools) {
+        app->asked_tools = TRUE;
         ask_to_install_tools(app);
         return;
     }
+    start_inspection(app);
+}
 
-    char *name = NULL, *version = NULL, *publisher = NULL, *description = NULL, *architecture = NULL;
-    if (is_deb) {
-        name = query_deb_field(path, "Package");
-        version = query_deb_field(path, "Version");
-        publisher = query_deb_field(path, "Maintainer");
-        architecture = query_deb_field(path, "Architecture");
-        description = query_deb_field(path, "Description");
+/* ---------- install ---------- */
+
+static char *last_line(const char *text) {
+    if (!text) return NULL;
+    char *copy = g_strstrip(g_strdup(text));
+    char *nl = strrchr(copy, '\n');
+    char *line = g_strdup(nl ? nl + 1 : copy);
+    g_free(copy);
+    g_strstrip(line);
+    return nonempty(line);
+}
+
+static void install_finished(GObject *source, GAsyncResult *result, gpointer data) {
+    App *app = data;
+    char *out = NULL, *err_text = NULL;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+                                                       &out, &err_text, &error);
+    gboolean success = ok && g_subprocess_get_successful(G_SUBPROCESS(source));
+    int exit_code = (ok && g_subprocess_get_if_exited(G_SUBPROCESS(source)))
+        ? g_subprocess_get_exit_status(G_SUBPROCESS(source)) : -1;
+
+    gtk_widget_set_sensitive(app->install, TRUE);
+    gtk_widget_set_sensitive(app->cancel, TRUE);
+
+    if (success) {
+        app->installed = TRUE;
+        gtk_button_set_label(GTK_BUTTON(app->install), "Done");
+        gtk_widget_set_visible(app->cancel, FALSE);
+        set_status(app, "Installed successfully.", FALSE, FALSE);
+    } else if (exit_code == 126) {
+        set_status(app, "Installation was cancelled.", FALSE, FALSE);
+    } else if (exit_code == 127) {
+        set_status(app, "Authentication failed. Please try again.", FALSE, TRUE);
     } else {
-        char *args[] = { "rpm", "-qp", "--qf", "%{NAME}\n%{VERSION}-%{RELEASE}\n%{VENDOR}\n%{ARCH}\n%{SUMMARY}", (char *)path, NULL };
-        char *metadata = run_query(args);
-        if (metadata) {
-            char **lines = g_strsplit(metadata, "\n", 5);
-            name = g_strdup(lines[0]); version = g_strdup(lines[1]); publisher = g_strdup(lines[2]);
-            architecture = g_strdup(lines[3]); description = g_strdup(lines[4]);
-            g_strfreev(lines); g_free(metadata);
-        }
+        char *detail = last_line(err_text);
+        set_status(app, detail ? detail : (error ? error->message : "The package could not be installed."),
+                   FALSE, TRUE);
+        g_free(detail);
     }
-    if (!name || !*name) {
-        g_free(name); name = readable_package_name(path);
-        g_free(app->package_path); app->package_path = g_strdup(path);
-        app->package_is_deb = is_deb;
-        gtk_label_set_text(GTK_LABEL(app->name), name);
-        gtk_label_set_text(GTK_LABEL(app->publisher), "Publisher details unavailable");
-        gtk_label_set_text(GTK_LABEL(app->version), is_deb ? "Debian package · version unavailable" : "RPM package · version unavailable");
-        gtk_label_set_text(GTK_LABEL(app->architecture), "Architecture unavailable");
-        gtk_label_set_text(GTK_LABEL(app->description), "Package metadata could not be read; the package manager will verify it before installation.");
-        gtk_widget_set_sensitive(app->install, TRUE);
-        gtk_label_set_text(GTK_LABEL(app->status), "Ready to install. Dependencies will be resolved by your package manager.");
-        gtk_widget_set_visible(app->status, TRUE);
-        g_free(name); g_free(version); g_free(publisher); g_free(description); g_free(architecture);
+    g_clear_error(&error);
+    g_free(out);
+    g_free(err_text);
+    g_clear_object(&app->installer);
+}
+
+static void on_install(GtkButton *button, gpointer data) {
+    (void)button;
+    App *app = data;
+    if (app->installed) { gtk_window_close(GTK_WINDOW(app->window)); return; }
+    if (!app->package_path || app->installer) return;
+
+    const char *mgr = find_manager(app->package_is_deb, app->package_is_rpm);
+    if (!mgr) return;
+
+    GPtrArray *a = g_ptr_array_new();
+    g_ptr_array_add(a, "pkexec");
+    if (g_str_equal(mgr, "pacman")) {
+        const char *script = "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; cd \"$d\"; extract(){ for m in \"$2\"; do ar p \"$1\" \"$m\" 2>/dev/null | tar -xf - -C . 2>/dev/null && return 0; done; return 1; }; extract \"$1\" 'data.tar.zst data.tar.xz data.tar.gz data.tar.bz2 data.tar.lz4 data.tar' || { echo 'Could not extract Debian data archive' >&2; exit 1; }; mkdir control; cd control; extract \"$1\" 'control.tar.zst control.tar.xz control.tar.gz control.tar.bz2 control.tar.lz4 control.tar' || exit 1; n=$(sed -n 's/^Package: //p' control | head -1); v=$(sed -n 's/^Version: //p' control | head -1); cd ..; test -n \"$n\" -a -n \"$v\"; printf 'pkgname = %s\\npkgver = %s\\npkgdesc = converted Debian package\\narch = any\\nsize = 1\\n' \"$n\" \"$v\" > .PKGINFO; tar --zstd -cf \"$d.pkg.tar.zst\" .; pacman -U --noconfirm \"$d.pkg.tar.zst\"";
+        g_ptr_array_add(a, "sh");
+        g_ptr_array_add(a, "-c");
+        g_ptr_array_add(a, (gpointer)script);
+        g_ptr_array_add(a, "sh");
+        g_ptr_array_add(a, app->package_path);
+    } else if (app->package_is_deb) {
+        g_ptr_array_add(a, "env");
+        g_ptr_array_add(a, "DEBIAN_FRONTEND=noninteractive");
+        g_ptr_array_add(a, (gpointer)mgr);
+        g_ptr_array_add(a, "install");
+        g_ptr_array_add(a, "-y");
+        g_ptr_array_add(a, app->package_path);
+    } else {
+        g_ptr_array_add(a, (gpointer)mgr);
+        g_ptr_array_add(a, "install");
+        g_ptr_array_add(a, "-y");
+        g_ptr_array_add(a, app->package_path);
+    }
+    g_ptr_array_add(a, NULL);
+    char **argv = (char **)g_ptr_array_free(a, FALSE);
+
+    GError *error = NULL;
+    app->installer = g_subprocess_newv((const char * const *)argv,
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+    g_free(argv);
+    if (!app->installer) {
+        set_status(app, error->message, FALSE, TRUE);
+        g_clear_error(&error);
         return;
     }
-
-    g_free(app->package_path); app->package_path = g_strdup(path);
-    app->package_is_deb = is_deb;
-    gtk_label_set_text(GTK_LABEL(app->name), name);
-    gtk_label_set_text(GTK_LABEL(app->publisher), publisher && *publisher ? publisher : "Unknown publisher");
-    gtk_label_set_text(GTK_LABEL(app->version), version && *version ? version : "Version unknown");
-    gtk_label_set_text(GTK_LABEL(app->architecture), architecture && *architecture ? architecture : "Architecture unavailable");
-    gtk_label_set_text(GTK_LABEL(app->description), description && *description ? description : "No package description provided.");
-    gtk_label_set_text(GTK_LABEL(app->status), "Ready to install. Dependencies will be resolved by your package manager.");
-    gtk_widget_set_visible(app->status, TRUE);
-    gtk_widget_set_sensitive(app->install, TRUE);
-    g_free(name); g_free(version); g_free(publisher); g_free(description); g_free(architecture);
+    gtk_widget_set_sensitive(app->install, FALSE);
+    gtk_widget_set_sensitive(app->cancel, FALSE);
+    set_status(app, "Installing…", TRUE, FALSE);
+    g_subprocess_communicate_utf8_async(app->installer, NULL, NULL, install_finished, app);
 }
+
+static void on_cancel(GtkButton *button, gpointer data) {
+    (void)button;
+    gtk_window_close(GTK_WINDOW(((App *)data)->window));
+}
+
+/* ---------- file selection ---------- */
 
 static void on_package_selected(GObject *source, GAsyncResult *result, gpointer data) {
     App *app = data;
@@ -289,7 +685,7 @@ static void on_open_package(GtkButton *button, gpointer data) {
     (void)button;
     App *app = data;
     GtkFileDialog *dialog = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(dialog, "Open a package");
+    gtk_file_dialog_set_title(dialog, "Choose a Package");
     GtkFileFilter *filter = gtk_file_filter_new();
     gtk_file_filter_set_name(filter, "Linux packages (.deb, .rpm)");
     gtk_file_filter_add_suffix(filter, "deb");
@@ -298,18 +694,27 @@ static void on_open_package(GtkButton *button, gpointer data) {
     g_list_store_append(filters, filter);
     gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
     gtk_file_dialog_open(dialog, GTK_WINDOW(app->window), NULL, on_package_selected, app);
-    g_object_unref(filters); g_object_unref(filter); g_object_unref(dialog);
+    g_object_unref(filters);
+    g_object_unref(filter);
+    g_object_unref(dialog);
 }
 
-static void activate(GtkApplication *application, gpointer user_data);
+static gboolean on_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer data) {
+    (void)target; (void)x; (void)y;
+    GFile *file = g_value_get_object(value);
+    char *path = file ? g_file_get_path(file) : NULL;
+    if (path) load_package(data, path);
+    g_free(path);
+    return path != NULL;
+}
 
-static void on_open_files(GtkApplication *application, GFile **files, gint n_files,
+static void on_open_files(GApplication *application, GFile **files, gint n_files,
                           const char *hint, gpointer data) {
-    (void)application; (void)hint; (void)data;
-    App *app = g_object_get_data(G_OBJECT(application), "arcade-installer-app");
+    (void)hint; (void)data;
+    App *app = g_object_get_data(G_OBJECT(application), APP_KEY);
     if (!app) {
-        activate(application, NULL);
-        app = g_object_get_data(G_OBJECT(application), "arcade-installer-app");
+        activate(GTK_APPLICATION(application), NULL);
+        app = g_object_get_data(G_OBJECT(application), APP_KEY);
     }
     if (app && n_files > 0) {
         char *path = g_file_get_path(files[0]);
@@ -318,134 +723,201 @@ static void on_open_files(GtkApplication *application, GFile **files, gint n_fil
     }
 }
 
-static char *platform_description(void) {
-    struct utsname info;
-    if (uname(&info) != 0)
-        return g_strdup("Platform: Linux");
-
-    const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
-    if (desktop && *desktop)
-        return g_strdup_printf("Platform: %s (%s)", info.sysname, info.machine);
-    return g_strdup_printf("Platform: %s (%s)", info.sysname, info.machine);
+static void on_shutdown(GApplication *application, gpointer data) {
+    (void)data;
+    App *app = g_object_get_data(G_OBJECT(application), APP_KEY);
+    if (app && app->icon_dir) { remove_tree(app->icon_dir); g_clear_pointer(&app->icon_dir, g_free); }
 }
 
-static GtkWidget *centered_label(const char *text, const char *style_class) {
+/* ---------- window ---------- */
+
+static GtkWidget *label_new(const char *text, const char *css_class, int max_chars) {
     GtkWidget *label = gtk_label_new(text);
     gtk_label_set_justify(GTK_LABEL(label), GTK_JUSTIFY_CENTER);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), max_chars);
     gtk_widget_set_halign(label, GTK_ALIGN_CENTER);
-    if (style_class)
-        gtk_widget_add_css_class(label, style_class);
+    if (css_class) gtk_widget_add_css_class(label, css_class);
     return label;
+}
+
+static GtkWidget *spacer(void) {
+    GtkWidget *s = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_vexpand(s, TRUE);
+    return s;
+}
+
+static GtkWidget *page_box(void) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_top(box, 4);
+    gtk_widget_set_margin_bottom(box, 24);
+    gtk_widget_set_margin_start(box, 28);
+    gtk_widget_set_margin_end(box, 28);
+    return box;
+}
+
+static GtkWidget *pill_button(const char *label, const char *css_class) {
+    GtkWidget *b = gtk_button_new_with_label(label);
+    gtk_widget_add_css_class(b, "pill");
+    if (css_class) gtk_widget_add_css_class(b, css_class);
+    gtk_widget_set_hexpand(b, TRUE);
+    return b;
 }
 
 static void activate(GtkApplication *application, gpointer user_data) {
     (void)user_data;
+    App *existing = g_object_get_data(G_OBJECT(application), APP_KEY);
+    if (existing) { gtk_window_present(GTK_WINDOW(existing->window)); return; }
+
     App *app = g_new0(App, 1);
-    app->window = adw_application_window_new(GTK_APPLICATION(application));
+    app->window = adw_application_window_new(application);
     gtk_window_set_title(GTK_WINDOW(app->window), "Arcade Installer");
-    gtk_window_set_default_size(GTK_WINDOW(app->window), 400, 570);
+    gtk_window_set_default_size(GTK_WINDOW(app->window), 380, 500);
     gtk_window_set_resizable(GTK_WINDOW(app->window), FALSE);
 
     AdwToolbarView *toolbar = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
     AdwHeaderBar *header = ADW_HEADER_BAR(adw_header_bar_new());
-    GtkWidget *header_title = gtk_label_new("Arcade Installer");
-    gtk_widget_add_css_class(header_title, "title");
-    adw_header_bar_set_title_widget(header, header_title);
+    adw_header_bar_set_title_widget(header, gtk_label_new(""));
+    adw_header_bar_set_show_title(header, FALSE);
+    adw_toolbar_view_set_top_bar_style(toolbar, ADW_TOOLBAR_FLAT);
     adw_toolbar_view_add_top_bar(toolbar, GTK_WIDGET(header));
 
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
-    gtk_widget_set_margin_top(root, 24);
-    gtk_widget_set_margin_bottom(root, 22);
-    gtk_widget_set_margin_start(root, 24);
-    gtk_widget_set_margin_end(root, 24);
-    adw_toolbar_view_set_content(toolbar, root);
+    app->toasts = adw_toast_overlay_new();
+    app->stack = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(app->stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    adw_toast_overlay_set_child(ADW_TOAST_OVERLAY(app->toasts), app->stack);
+    adw_toolbar_view_set_content(toolbar, app->toasts);
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(app->window), GTK_WIDGET(toolbar));
 
-    GtkWidget *details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_set_valign(details, GTK_ALIGN_CENTER);
-    gtk_widget_set_vexpand(details, TRUE);
-    gtk_box_append(GTK_BOX(root), details);
+    /* Empty page */
+    GtkWidget *empty = page_box();
+    gtk_box_append(GTK_BOX(empty), spacer());
+    GtkWidget *empty_icon_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(empty_icon_box, "launch-logo");
+    gtk_widget_set_halign(empty_icon_box, GTK_ALIGN_CENTER);
+    GtkWidget *empty_icon = gtk_image_new_from_file("/usr/local/share/icons/hicolor/256x256/apps/arcade-installer.png");
+    if (!gtk_image_get_paintable(GTK_IMAGE(empty_icon)))
+        gtk_image_set_from_file(GTK_IMAGE(empty_icon), "assets/arcade-installer.png");
+    gtk_image_set_pixel_size(GTK_IMAGE(empty_icon), 72);
+    gtk_widget_set_hexpand(empty_icon, TRUE);
+    gtk_widget_set_vexpand(empty_icon, TRUE);
+    gtk_box_append(GTK_BOX(empty_icon_box), empty_icon);
+    gtk_box_append(GTK_BOX(empty), empty_icon_box);
+    GtkWidget *empty_title = label_new("Install an App", "app-name", 30);
+    gtk_widget_set_margin_top(empty_title, 22);
+    gtk_box_append(GTK_BOX(empty), empty_title);
+    GtkWidget *empty_sub = label_new("Drop a .deb or .rpm package here, or choose one to get started.", "dim-label", 30);
+    gtk_widget_set_margin_top(empty_sub, 8);
+    gtk_box_append(GTK_BOX(empty), empty_sub);
+    GtkWidget *version = label_new("Arcade Installer " APP_VERSION, "caption", 30);
+    gtk_widget_add_css_class(version, "dim-label");
+    gtk_widget_set_margin_top(version, 8);
+    gtk_box_append(GTK_BOX(empty), version);
+    gtk_box_append(GTK_BOX(empty), spacer());
+    GtkWidget *choose = pill_button("Choose Package…", "suggested-action");
+    g_signal_connect(choose, "clicked", G_CALLBACK(on_open_package), app);
+    gtk_box_append(GTK_BOX(empty), choose);
+    gtk_stack_add_named(GTK_STACK(app->stack), empty, "empty");
 
-    GtkWidget *package_icon = gtk_image_new_from_icon_name("application-x-executable-symbolic");
-    gtk_image_set_pixel_size(GTK_IMAGE(package_icon), 56);
-    gtk_widget_set_halign(package_icon, GTK_ALIGN_CENTER);
-    gtk_widget_set_margin_bottom(package_icon, 8);
-    gtk_box_append(GTK_BOX(details), package_icon);
+    /* Loading page */
+    GtkWidget *loading = page_box();
+    gtk_box_append(GTK_BOX(loading), spacer());
+    app->loading_spinner = gtk_spinner_new();
+    gtk_widget_set_size_request(app->loading_spinner, 32, 32);
+    gtk_widget_set_halign(app->loading_spinner, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(loading), app->loading_spinner);
+    app->loading_label = label_new("Reading package…", "dim-label", 30);
+    gtk_widget_set_margin_top(app->loading_label, 14);
+    gtk_box_append(GTK_BOX(loading), app->loading_label);
+    gtk_box_append(GTK_BOX(loading), spacer());
+    gtk_stack_add_named(GTK_STACK(app->stack), loading, "loading");
 
-    app->name = centered_label("Choose a package", "title-1");
-    gtk_box_append(GTK_BOX(details), app->name);
-    app->publisher = centered_label("Open a .deb or .rpm file to view details", "dim-label");
-    gtk_box_append(GTK_BOX(details), app->publisher);
-    app->version = centered_label("", "dim-label");
-    gtk_box_append(GTK_BOX(details), app->version);
-    app->architecture = centered_label("", "dim-label");
-    gtk_box_append(GTK_BOX(details), app->architecture);
-    app->description = centered_label("", "dim-label");
-    gtk_widget_set_margin_top(app->description, 6);
-    gtk_box_append(GTK_BOX(details), app->description);
-    GtkWidget *location_title = centered_label("INSTALL LOCATION", "caption-heading");
-    gtk_widget_set_margin_top(location_title, 12);
-    gtk_box_append(GTK_BOX(details), location_title);
-    GtkWidget *location = centered_label("System-wide · /", "dim-label");
-    gtk_box_append(GTK_BOX(details), location);
+    /* Package page */
+    GtkWidget *page = page_box();
+    gtk_box_append(GTK_BOX(page), spacer());
 
-    char *platform = platform_description();
-    GtkWidget *platform_label = centered_label(platform, "dim-label");
-    gtk_widget_set_margin_top(platform_label, 8);
-    gtk_box_append(GTK_BOX(details), platform_label);
-    g_free(platform);
+    app->icon = gtk_image_new();
+    gtk_widget_set_halign(app->icon, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(page), app->icon);
+    app->icon_fallback = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(app->icon_fallback, "icon-fallback");
+    gtk_widget_set_halign(app->icon_fallback, GTK_ALIGN_CENTER);
+    GtkWidget *fallback_glyph = gtk_image_new_from_icon_name("package-x-generic-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(fallback_glyph), 44);
+    gtk_widget_set_hexpand(fallback_glyph, TRUE);
+    gtk_widget_set_vexpand(fallback_glyph, TRUE);
+    gtk_box_append(GTK_BOX(app->icon_fallback), fallback_glyph);
+    gtk_box_append(GTK_BOX(page), app->icon_fallback);
 
-    app->progress = gtk_progress_bar_new();
-    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(app->progress), FALSE);
-    gtk_widget_set_visible(app->progress, FALSE);
-    gtk_box_append(GTK_BOX(root), app->progress);
+    app->name = label_new("", "app-name", 26);
+    gtk_widget_set_margin_top(app->name, 22);
+    gtk_box_append(GTK_BOX(page), app->name);
+    app->publisher = label_new("", "heading", 34);
+    gtk_widget_add_css_class(app->publisher, "dim-label");
+    gtk_widget_set_margin_top(app->publisher, 4);
+    gtk_box_append(GTK_BOX(page), app->publisher);
+    app->meta = label_new("", "caption", 34);
+    gtk_widget_add_css_class(app->meta, "dim-label");
+    gtk_widget_set_margin_top(app->meta, 2);
+    gtk_box_append(GTK_BOX(page), app->meta);
+    app->description = label_new("", NULL, 36);
+    gtk_label_set_lines(GTK_LABEL(app->description), 3);
+    gtk_label_set_ellipsize(GTK_LABEL(app->description), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_margin_top(app->description, 18);
+    gtk_box_append(GTK_BOX(page), app->description);
+    gtk_box_append(GTK_BOX(page), spacer());
 
-    app->status = centered_label("", "dim-label");
-    gtk_widget_set_visible(app->status, FALSE);
-    gtk_box_append(GTK_BOX(root), app->status);
+    app->status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(app->status_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_bottom(app->status_box, 16);
+    app->status_spinner = gtk_progress_bar_new();
+    gtk_widget_set_size_request(app->status_spinner, 120, 6);
+    gtk_box_append(GTK_BOX(app->status_box), app->status_spinner);
+    app->status = label_new("", "dim-label", 38);
+    gtk_label_set_lines(GTK_LABEL(app->status), 2);
+    gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(app->status_box), app->status);
+    gtk_widget_set_visible(app->status_box, FALSE);
+    gtk_box_append(GTK_BOX(page), app->status_box);
 
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    gtk_widget_set_halign(buttons, GTK_ALIGN_FILL);
-    gtk_box_append(GTK_BOX(root), buttons);
-
-    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
-    gtk_widget_add_css_class(cancel, "pill");
-    gtk_widget_add_css_class(cancel, "cancel-pill");
-    gtk_widget_set_hexpand(cancel, TRUE);
-    g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel), app);
-    gtk_box_append(GTK_BOX(buttons), cancel);
-
-    GtkWidget *open = gtk_button_new_with_label("Select package…");
-    gtk_widget_add_css_class(open, "pill");
-    g_signal_connect(open, "clicked", G_CALLBACK(on_open_package), app);
-    gtk_box_append(GTK_BOX(root), open);
-
-    app->install = gtk_button_new_with_label("Install");
-    gtk_widget_add_css_class(app->install, "suggested-action");
-    gtk_widget_add_css_class(app->install, "pill");
-    gtk_widget_set_hexpand(app->install, TRUE);
-    gtk_widget_set_sensitive(app->install, FALSE);
+    gtk_box_set_homogeneous(GTK_BOX(buttons), TRUE);
+    app->cancel = pill_button("Cancel", "cancel-pill");
+    g_signal_connect(app->cancel, "clicked", G_CALLBACK(on_cancel), app);
+    gtk_box_append(GTK_BOX(buttons), app->cancel);
+    app->install = pill_button("Install", "suggested-action");
     g_signal_connect(app->install, "clicked", G_CALLBACK(on_install), app);
     gtk_box_append(GTK_BOX(buttons), app->install);
+    gtk_box_append(GTK_BOX(page), buttons);
+    gtk_stack_add_named(GTK_STACK(app->stack), page, "package");
+
+    gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "empty");
+
+    GtkDropTarget *drop = gtk_drop_target_new(G_TYPE_FILE, GDK_ACTION_COPY);
+    g_signal_connect(drop, "drop", G_CALLBACK(on_drop), app);
+    gtk_widget_add_controller(app->window, GTK_EVENT_CONTROLLER(drop));
 
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(provider,
-        "button.cancel-pill { background-color: alpha(@theme_fg_color, 0.08); color: @theme_fg_color; border-color: transparent; }"
-        "button.cancel-pill:hover { background-color: alpha(@theme_fg_color, 0.15); }");
+        "label.app-name { font-size: 24px; font-weight: 700; }"
+        "box.icon-fallback { min-width: 96px; min-height: 96px; border-radius: 22px;"
+        "  background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; }"
+        "box.launch-logo { min-width: 96px; min-height: 96px; }"
+        "button.cancel-pill { background-color: #c01c28; color: white; border-color: transparent; }"
+        "button.cancel-pill:hover { background-color: #a4151e; }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
         GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
 
+    g_object_set_data(G_OBJECT(application), APP_KEY, app);
     gtk_window_present(GTK_WINDOW(app->window));
-    g_object_set_data(G_OBJECT(application), "arcade-installer-app", app);
 }
 
 int main(int argc, char **argv) {
-    AdwApplication *application = adw_application_new(
-        "com.arcade.Installer", G_APPLICATION_HANDLES_OPEN);
+    AdwApplication *application = adw_application_new("com.arcade.Installer", G_APPLICATION_HANDLES_OPEN);
     g_signal_connect(application, "activate", G_CALLBACK(activate), NULL);
     g_signal_connect(application, "open", G_CALLBACK(on_open_files), NULL);
+    g_signal_connect(application, "shutdown", G_CALLBACK(on_shutdown), NULL);
     int status = g_application_run(G_APPLICATION(application), argc, argv);
     g_object_unref(application);
     return status;
